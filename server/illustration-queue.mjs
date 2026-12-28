@@ -31,7 +31,7 @@ export class IllustrationQueue {
   async generate(job, signal) {
     try {
       const s = this.store.story(job.storyId);
-      const c = job.target === 'portrait' ? null : this.store.chapters(s.id).find(c => c.number === Number(job.target));
+      const c = job.target === 'portrait' ? null : this.store.chapterPage(s.id,Number(job.target),1)[0];
       if (job.target !== 'portrait' && !c) throw new Error('章节不存在');
       job.status = 'running'; this.store.saveIllustration(job); this.emit(s.id, { type:'image', target:job.target });
       const profile = await this.store.profile(s.imageProfile);
@@ -43,10 +43,15 @@ export class IllustrationQueue {
       }
       const result = await this.provider.image({ ...profile, model:job.model || s.imageModel || profile.model }, prompt, { signal, referenceImage });
       if (signal.aborted) throw new Error('已暂停');
-      job.image = await this.writeImage(s.id, job.target, result);
-      job.status = 'completed'; job.error = ''; job.generatedPrompt = prompt;
-      job.characterSignature = JSON.stringify(s.protagonist || {});
-      if (c) this.store.saveImage(s.id, c.number, job.image, job.prompt || '');
+      const completed = {...job,status:'completed',error:'',generatedPrompt:prompt,characterSignature:JSON.stringify(s.protagonist || {})};
+      if (this.store.commitImage) {
+        await this.store.commitImage(completed,result);
+        this.emit(s.id,{ type:'image',target:job.target });
+        return;
+      }
+      completed.image = await this.writeImage(s.id,job.target,result);
+      if (c) this.store.saveImage(s.id,c.number,completed.image,job.prompt || '');
+      Object.assign(job,completed);
     } catch (e) { job.status = signal.aborted ? 'paused' : 'failed'; job.error = signal.aborted ? '生图已暂停，可重试' : e.message; }
     if (this.store.story(job.storyId)) { this.store.saveIllustration(job); this.emit(job.storyId, { type:'image', target:job.target }); }
   }

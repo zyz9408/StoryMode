@@ -108,7 +108,6 @@ export function resolvePreset(preset, context = {}, { history = context.chatHist
   const sub = environment.substitute;
   const diagnostics = [...p.warnings];
   if (settings.custom_prompt_post_processing && settings.custom_prompt_post_processing!=='none') diagnostics.push(`尚未应用供应商专用消息后处理：${settings.custom_prompt_post_processing}`);
-  if (settings.openai_max_context) diagnostics.push('上下文上限已保留；当前未启用 SillyTavern 模型分词器的 token 裁剪，超长请求由供应商报错。');
   for (const script of p.regexScripts) if (!script.groupDisabled && !script.disabled && !script.substituteRegex && !regexFromString(script.findRegex)) diagnostics.push(`正则「${script.scriptName}」表达式无效，已跳过。`);
   const process = (text, placement, options={})=>applyRegex(text,p.regexScripts,placement,{...options,substitute:sub});
   const format = (template, text, macro) => text ? sub((template || `{{${macro}}}`).replaceAll(`{{${macro}}}`,()=>text).replaceAll('{0}',()=>text)) : '';
@@ -135,7 +134,31 @@ export function resolvePreset(preset, context = {}, { history = context.chatHist
     return {...entry,content,reason};
   });
   // Stored history already received non-prompt regexes when it was written.
-  const chat = history.map((m,index)=>({...m,content:process(m.content,m.role==='assistant' ? 2 : 1,{isPrompt:true,depth:history.length-index-1+(taskMessage ? 1 : 0)})}));
+  // Reserve room for the current task, preset and output before selecting the
+  // newest complete history messages. Use characters as a conservative estimate.
+  const limit = Number(settings.openai_max_context);
+  const reserve = Number(p.parameters.openai_max_tokens ?? settings.openai_max_tokens) || 4096;
+  const fixed = items.reduce((sum,i)=>sum+i.content.length+8,0) + (taskMessage?.length || 0)
+    + (context.exampleMessages || []).reduce((sum,m)=>sum+m.content.length+8,0);
+  let budget = 16000;
+  if (Number.isFinite(limit) && limit > 0) {
+    budget = Math.max(0, Math.min(budget, limit - Math.max(0,reserve) - fixed));
+    if (!budget) diagnostics.push('按字符估算，任务和预留输出已占满上下文。请检查预设上下文及输出上限。');
+  }
+  const chat = [];
+  let start = history.length, remaining = budget;
+  while (start > 0 && history[start-1].content.length + 8 <= remaining) {
+    remaining -= history[--start].content.length + 8;
+  }
+  let used = 0;
+  for (let i=start;i<history.length;i++) {
+    const m=history[i];
+    const content=process(m.content,m.role==='assistant' ? 2 : 1,{isPrompt:true,depth:history.length-i-1+(taskMessage ? 1 : 0)});
+    chat.push({...m,content}); used+=content.length+8;
+    while (used>budget && chat.length) used-=chat.shift().content.length+8;
+  }
+  if (chat.length < history.length)
+    diagnostics.push('历史正文按字符估算裁剪，保留最近 '+chat.length+' / '+history.length+' 条消息。当前任务和预设指令保留。');
   if (taskMessage) chat.push({role:'user',content:process(process(taskMessage,1),1,{isPrompt:true,depth:0})});
   // ST starts with newest-first history, inserts depth buckets, then reverses.
   const reverseChat = [...chat].reverse(); let inserted=0;

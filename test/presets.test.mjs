@@ -6,7 +6,7 @@ import { resolve } from 'node:path';
 import { importPreset, resolvePreset, exportPreset } from '../server/presets.mjs';
 import { Store } from '../server/store.mjs';
 import { BrowserStore } from '../src/browser/store.mjs';
-import { Provider } from '../server/provider.mjs';
+import { Provider, prepareTextRequest } from '../server/provider.mjs';
 import { buildApp } from '../server/app.mjs';
 import { startMock } from './mock-provider.mjs';
 
@@ -160,4 +160,17 @@ test('每次文件导入分配独立正则组，同名文件不合并，组停�
   assert.equal(preset.regexScripts[0].groupName,'原预设');assert.equal(preset.regexScripts[0].groupId,preset.regexScripts[1].groupId);
   preset.regexScripts.push(...disabled);
   assert.deepEqual(importPreset(exportPreset(preset)).regexScripts,preset.regexScripts);
+});
+
+test('历史正文裁剪保留近期消息、系统指令和当前任务，尊重预设上下文',()=>{
+  const chatHistory=Array.from({length:60},(_,i)=>({role:'assistant',content:'第'+i+'回'+'字'.repeat(3000)}));
+  const preset=importPreset({openai_max_context:9000,openai_max_tokens:2000,prompts:[{identifier:'main',content:'固定指令'},{identifier:'chatHistory',marker:true}]});
+  const {resolved,body}=prepareTextRequest({model:'test'},'写下一回',{preset,chatHistory,world:{place:'江陵'}});
+  const messages=body.messages.filter(m=>m.role==='assistant');
+  assert.equal(messages.length,2);
+  assert.equal(messages.at(-1).content,chatHistory.at(-1).content);
+  assert.ok(resolved.warnings.some(w=>w.includes('裁剪')));
+  assert.ok(body.messages.some(m=>m.content.includes('固定指令')));
+  assert.match(body.messages.at(-1).content,/江陵/);
+  assert.equal(chatHistory.length,60);
 });

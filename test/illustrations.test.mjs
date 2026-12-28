@@ -59,6 +59,21 @@ test('自动生图失败不会中止正文，错误持久化且能补齐重试',
   assert.ok(h.store.chapters(h.id).every(c=>c.image));assert.equal(h.store.story(h.id).status,'completed');
 });
 
+test('只切换联网考据不会中断正在生成的立绘，导出同步模式',async t=>{
+  const h=await harness(t,{slow:true});
+  const url='/api/stories/'+h.id;
+  const config={textProfile:h.profile.id,imageProfile:h.profile.id,researchProfile:h.profile.id,autoImages:true};
+  assert.ok(h.app.imagery.hasActive(h.id));
+  for(const offline of [false,true]) {
+    const r=await h.post(url+'/config',{...config,offline});
+    assert.equal(r.statusCode,200);
+    assert.equal(h.store.story(h.id).grounding,offline?'model':'pending');
+    assert.equal(h.controls.aborted,false);
+    const exported=await h.app.inject(url+'/export');
+    assert.ok(exported.body.includes(offline?'模式：模型直接推演':'模式：待联网考据'));
+  }
+});
+
 test('未配置生图保留待处理状态，配置后补齐已有章节',async t=>{
   const h=await harness(t,{noProfile:true});await finish(h);
   assert.ok(h.store.illustrations(h.id).every(j=>j.status==='blocked'));

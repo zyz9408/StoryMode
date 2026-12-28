@@ -21,7 +21,7 @@ async function initialize() {
     try{return await fetch(url,options);}catch(e){if(options?.signal?.aborted)throw e;throw new Error('浏览器无法连接模型：请使用 HTTPS 接口并允许本页面跨域访问（CORS）。');}
   };
   const provider=new Provider(directFetch);engine.provider=provider;
-  const imagery=new IllustrationQueue(store,provider,'',(id,event)=>engine.emit(id,event),{read:image=>store.readImage(image),write:(id,target,result)=>store.writeImage(id,target,result)});
+  const imagery=new IllustrationQueue(store,provider,'',(id,event)=>engine.emit(id,event),{read:image=>store.readImage(image)});
   engine.on('chapterCommitted',({id,number})=>{if(store.story(id)?.autoImages!==false)imagery.enqueue(id,String(number));});
   engine.on('setupReady',id=>{if(Object.values(store.story(id)?.protagonist||{}).some(Boolean))imagery.enqueue(id,'portrait');});
   store.onError=()=>{void engine.shutdown();void imagery.shutdown();};
@@ -42,6 +42,12 @@ async function initialize() {
       if(method==='POST'&&store.error)throw store.error;
       let sent;const headers={};const reply={type(type){headers['Content-Type']=type;return this;},header(k,v){headers[k]=v;return this;},send(value){sent=value;return value;}};
       try{
+        if(url.startsWith('/api/stories/') && params.id) {
+          if(params.from!==undefined)await store.ensureChapters(params.id,Number(params.from),4);
+          else if(!url.endsWith('/reader'))await store.ensureChapters(params.id);
+        }
+        if(url.endsWith('/preview') && body?.storyId)await store.ensureChapters(body.storyId);
+        if(method==='POST'&&storyLocks.has(params.id))throw new Error('模拟正在处理，请稍后再试');
         const result=await route.handler({params,body},reply);
         if(method==='POST')await store.flush();
         return {data:store.publicImages(sent??result),headers};

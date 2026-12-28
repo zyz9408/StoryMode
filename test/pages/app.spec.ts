@@ -21,20 +21,29 @@ async function configure(page:any) {
   await page.locator('input[type=password]').fill('pages-test-secret');
   await page.getByLabel('模型名称').fill('mock-text');await page.getByRole('button',{name:'载入列表',exact:true}).click();
   await expect(page.getByRole('status')).toContainText('已载入 4 个模型');
+  await page.getByRole('button',{name:'保存配置',exact:true}).click();
+  await expect(page.getByRole('status')).toContainText('配置已保存');
   await page.getByRole('button',{name:'关闭',exact:true}).click();
 }
 
-test('Gemini 联网检测与开局考据在浏览器存档中保留',async({page})=>{
+for (const mode of ['gemini','responses']) test(mode + ' 联网检测与开局考据在浏览器存档中保留',async({page})=>{
   await page.goto('./');await configure(page);
   await page.getByRole('button',{name:'模型连接'}).click();
   await page.getByRole('button',{name:'浏览器测试',exact:true}).click();
+  await page.getByLabel('联网接口模式').selectOption(mode);
   await page.getByRole('button',{name:'检测联网能力'}).click();
   await expect(page.getByRole('status')).toContainText('联网成功');
+  await page.getByRole('button',{name:'保存配置',exact:true}).click();
+  await expect(page.getByRole('status')).toContainText('配置已保存');
   await page.getByRole('button',{name:'关闭',exact:true}).click();
   await page.getByRole('button',{name:'开启新的模拟'}).click();
   await page.getByLabel('你的名字').fill('考据测试');await page.getByLabel('你想模拟什么？').fill('假如关羽没有死');
   await page.getByLabel('开启联网考据',{exact:true}).check();
-  await page.getByLabel('Gemini 考据模型',{exact:true}).selectOption({label:'浏览器测试 · mock-text'});
+  if(mode==='responses') {
+    await page.getByLabel('按章节补充考据').check();
+    await page.getByLabel('快速生成',{exact:true}).check();
+  }
+  await page.getByLabel('考据模型',{exact:true}).selectOption({label:'浏览器测试 · mock-text'});
   await page.getByRole('button',{name:'生成开局设定'}).click();
   await page.getByRole('button',{name:'确认设定，开始推演'}).click();
   await expect(page.locator('.decision-box .eyebrow')).toContainText('第 3 章',{timeout:30000});
@@ -45,6 +54,19 @@ test('Gemini 联网检测与开局考据在浏览器存档中保留',async({page
     const db=await new Promise<IDBDatabase>(resolve=>{const r=indexedDB.open(dbs.find(d=>d.name?.startsWith('storymode-pages'))!.name!);r.onsuccess=()=>resolve(r.result);});
     const rows=await new Promise<any[]>(resolve=>{const r=db.transaction('stories').objectStore('stories').getAll();r.onsuccess=()=>resolve(r.result);});db.close();return rows;
   });
+  expect(stories[0].researchNotes[0].evidence).toBe(mode==='gemini'?'gemini-grounding':'openai-responses');
+  await expect(page.getByText('已联网考据',{exact:true})).toBeVisible();
+  if(mode==='responses') {
+    await page.getByRole('button',{name:/设定与历史资料/}).click();
+    await page.getByText('OpenAI Responses · 考据笔记').click();
+    await expect(page.locator('.research-citation')).toHaveAttribute('href','https://example.com/history');
+    await page.getByRole('button',{name:'本次模拟模型'}).click();
+    await expect(page.getByLabel('按章节补充考据')).toBeChecked();
+    await expect(page.getByLabel('快速生成',{exact:true})).toBeChecked();
+    await page.getByLabel('开启联网考据',{exact:true}).uncheck();
+    await page.getByRole('button',{name:'保存选择'}).click();
+    await expect(page.getByText('沿用已有考据',{exact:true})).toBeVisible();
+  }
   expect(stories[0].offline).toBe(false);expect(stories[0].sources).toHaveLength(1);expect(stories[0].researchNotes).toHaveLength(1);
 });
 test('Pages子路径：预设、浏览器直连、15章完结、生图、刷新、重写、导出、删除',async({page,context})=>{
@@ -67,8 +89,36 @@ test('Pages子路径：预设、浏览器直连、15章完结、生图、刷新�
   await page.getByRole('button',{name:/终\s*结局评价/}).click();await expect(page.locator('.score-total')).toContainText('72');await expect(page.locator('.score-item')).toHaveCount(5);await expect(page.locator('.scorecard')).toContainText('对手结局越差，此项越高');await expect(page.locator('.score-item').filter({hasText:'对手'})).toContainText('65 分');
   await page.getByRole('button',{name:'重新生成评分',exact:true}).click();await expect(page.locator('.progress-bar')).toContainText('本次模拟已完成');await expect(page.locator('.score-total')).toContainText('72');
   await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBeTruthy();await page.setViewportSize({width:1440,height:1000});
+  await page.addInitScript(()=>{
+    const get=IDBObjectStore.prototype.get;
+    (window as any).readChapterKeys=[];
+    IDBObjectStore.prototype.get=function(key){
+      if(this.name==='chapters')(window as any).readChapterKeys.push(key);
+      return get.call(this,key);
+    };
+  });
   await page.reload();await expect(page.locator('.story-tags')).toContainText('15 / 15 章');await expect(page.locator('.chapter-image').first()).toBeVisible();
-  await page.locator('.chapter-nav').getByRole('button',{name:/江陵记事2$/}).click();await page.locator('[data-chapter="2"]').getByRole('button',{name:'重新生成本章'}).click();await expect(page.getByRole('dialog')).toContainText('本章及之后所有章节');await page.getByRole('button',{name:'开始重新生成'}).click();for(const number of [3,7,11]) {
+  const readKeys=await page.evaluate(()=>(window as any).readChapterKeys as string[]);
+  expect(readKeys.length).toBeGreaterThan(0);
+  expect(readKeys.every(k=>k.endsWith(':15'))).toBeTruthy();
+  const imageKeys=()=>page.evaluate(async()=>{
+    const list=await indexedDB.databases();
+    const db=await new Promise<IDBDatabase>(ok=>{const r=indexedDB.open(list.find(d=>d.name?.startsWith('storymode-pages'))!.name!);r.onsuccess=()=>ok(r.result);});
+    const keys=await new Promise<IDBValidKey[]>(ok=>{const r=db.transaction('images').objectStore('images').getAllKeys();r.onsuccess=()=>ok(r.result);});
+    db.close();return keys;
+  });
+  await expect.poll(async()=>(await imageKeys()).length).toBe(16);
+  const before=await imageKeys();
+  await page.locator('[data-chapter="15"]').getByRole('button',{name:'插图',exact:true}).click();
+  await page.getByRole('button',{name:'生成插图',exact:true}).click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  const after=await imageKeys();expect(after).toHaveLength(16);expect(after.filter(id=>!before.includes(id))).toHaveLength(1);
+  await page.locator('.chapter-nav').getByRole('button',{name:/江陵记事2$/}).click();
+  await expect(page.locator('[data-chapter="5"]')).toHaveCount(1);
+  await expect(page.locator('[data-chapter="6"]')).toHaveCount(0);
+  await page.locator('[data-chapter="5"] .chapter-end').scrollIntoViewIfNeeded();
+  await expect(page.locator('[data-chapter="6"]')).toHaveCount(1);
+  await page.locator('[data-chapter="2"]').getByRole('button',{name:'重新生成本章'}).click();await expect(page.getByRole('dialog')).toContainText('本章及之后所有章节');await page.getByRole('button',{name:'开始重新生成'}).click();for(const number of [3,7,11]) {
     await expect(page.locator('.decision-box .eyebrow')).toContainText(`第 ${number} 章`,{timeout:30000});
     await page.reload();await expect(page.getByRole('heading',{name:'这一次，由你决定。'})).toBeVisible();
     await page.getByRole('button',{name:/A\s*冒险庇护来客/}).click();await page.getByRole('button',{name:'作出选择，继续故事'}).click();

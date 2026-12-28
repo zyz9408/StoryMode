@@ -1,9 +1,24 @@
+import { collectResearch, researchHint, researchContext } from './research.mjs';
 import { needsChapterContinuation, continueChapter } from './chapter-continuation.mjs';
 import { settleScorecard } from './scorecard.mjs';
 import { recoverEndingEvidence, endingLabels, supplementEnding } from './ending-evidence.mjs';
 import { EventEmitter } from './events.mjs';
 import { setupSchema, outlineSchema, reoutlineSchema, rewriteReviewSchema, reviewSchemaFor, evaluationSchema, countWords, storyProse, validateTransition, settleResources, resourceIssues, resourceRepairSchema, narrativeIssues, endingIssues } from './schema.mjs';
-import { setupTask, outlineTask, chapterTask, reviewTask, evaluationTask, rewriteTask, rewriteReviewTask, pacing, endingPolicy, completeEndingTask } from './prompts.mjs';
+import { fastChapterTask, setupTask, outlineTask, chapterTask, reviewTask, evaluationTask, rewriteTask, rewriteReviewTask, pacing, endingPolicy, completeEndingTask } from './prompts.mjs';
+
+function chapterSummaries(chapters, full) {
+  // Preserve opening, recent detail and chapter numbers for evaluation.
+  let budget = 12000;
+  const summaries=[];
+  for(let i=chapters.length-1;i>=0;i--) {
+    const c=chapters[i];
+    if(!full && i>0 && budget<=0)continue;
+    const summary=c.summary.slice(0,i>=chapters.length-3?1200:500);
+    summaries.push({number:c.number,title:c.title,summary});
+    budget-=summary.length+c.title.length;
+  }
+  return summaries.reverse();
+}
 
 export class Engine extends EventEmitter {
   constructor(store, provider) { super(); this.store = store; this.provider = provider; this.jobs = new Map(); }
@@ -38,10 +53,9 @@ export class Engine extends EventEmitter {
       event: s.event, player: s.name, preset: this.store.activePreset(s), protagonist: s.protagonist, setup: s.setup, grounding: s.grounding,
       macroState: this.macroState(s),
       chatHistory: chapters.flatMap(c=>[{role:'assistant',content:c.body},...s.decisions.filter(d=>d.chapter===c.number).map(d=>({role:'user',content:d.choice}))]),
-      research: s.researchNotes.slice(-5).map(n => ({ notes: n.notes.slice(0, 8000), query: n.query })),
-      sources: s.sources,
+      ...researchContext(s),
       world: s.world, outline: s.outline, regeneration: s.regeneration,
-      summaries: chapters.map((c, i) => ({ number: c.number, title: c.title, summary: c.summary.slice(0, i >= chapters.length - 3 ? 1200 : 500) })),
+      summaries: chapterSummaries(chapters, s.phase==='evaluation'),
       recentProse: storyProse(chapters.at(-1)?.body || '').slice(-5000), decisions: s.decisions,
     };
   }
@@ -66,16 +80,11 @@ export class Engine extends EventEmitter {
     s.error = ''; s.errorDetails=null; s.status = s.phase === 'chapters' || s.phase === 'evaluation' ? 'generating' : 'preparing';
     this.publish(s);
     const profile = await this.store.profile(s.textProfile);
+    const dynamic = !s.offline && s.dynamicResearch;
+    const hint = dynamic ? researchHint : '';
     const json = (task, ctx, schema) => this.provider.json(profile, task, ctx, schema, { signal });
     if (!s.offline && !s.researchNotes.length && !['setup', 'confirm'].includes(s.phase)) {
-      s.progress = '正在联网考据背景并核对来源'; this.checkpoint(s, signal);
-      const researchProfile = await this.store.profile(s.researchProfile);
-      const query = JSON.stringify({ event: s.event, setup: s.setup });
-      const result = await this.provider.research(researchProfile, query, { signal });
-      this.guard(signal);
-      s.researchNotes.push({ query, notes: result.notes, evidence: result.evidence });
-      s.sources = [...new Map([...s.sources, ...result.sources].map(source => [source.url, source])).values()];
-      s.grounding = 'verified'; this.checkpoint(s, signal);
+      await collectResearch(this,s,signal,JSON.stringify({ event:s.event, setup:s.setup }));
     }
     if (s.phase === 'setup') {
       s.progress = '正在解析事件与开局假设'; this.checkpoint(s, signal);
@@ -88,20 +97,22 @@ export class Engine extends EventEmitter {
     }
     if (s.phase === 'outline') {
       s.progress = '正在安排故事结构、人物与资源账本'; this.checkpoint(s, signal);
-      const result = await json(outlineTask, this.context(s), outlineSchema);
+      const result = await json(outlineTask + hint, this.context(s), outlineSchema);
       this.guard(signal); Object.assign(s, result); s.phase = 'chapters'; s.status = 'generating'; this.checkpoint(s, signal);
     }
     if (s.phase === 'reoutline') {
       s.progress = `正在从第 ${s.regeneration.from} 章重新规划后续故事`; this.checkpoint(s, signal);
-      const result = await json('重新规划后续故事。只依据已完成前文、当前世界和 regeneration.instruction；此前删除的未来不再成立。返回 plannedChapters（全书最终章号）、outline（从 regeneration.from 开始连续至终章的 number,title,purpose）、decisionChapters（只在重大转折安排，允许为空）。不得改写前文或重置资源。最迟30章结束，可自然提前完结。后续写作落实重生成要求。', this.context(s), reoutlineSchema(s.regeneration.from));
+      const result = await json('重新规划后续故事。只依据已完成前文、当前世界和 regeneration.instruction；此前删除的未来不再成立。返回 plannedChapters（全书最终章号）、outline（从 regeneration.from 开始连续至终章的 number,title,purpose）、decisionChapters（只在重大转折安排，允许为空）。不得改写前文或重置资源。最迟30章结束，可自然提前完结。后续写作落实重生成要求。' + hint, this.context(s), reoutlineSchema(s.regeneration.from));
       this.guard(signal); Object.assign(s, result); s.phase = 'chapters'; s.status = 'generating'; this.checkpoint(s, signal);
     }
     while (s.phase === 'chapters') {
       this.guard(signal);
-      const number = this.store.chapters(s.id).length + 1;
+      const number = this.store.chapterCount(s.id) + 1;
       if (number > 30) throw new Error('已到章数上限，缺少有效结局检查点');
+      const question = s.outline.find(c=>c.number===number)?.researchQuestion?.trim();
+      if (dynamic && question && !s.draft?.body) await collectResearch(this,s,signal,question,number);
       const terminal = number === 30 || number === s.plannedChapters || s.outline.length === 1;
-      const allowDecision = !terminal && number >= 2 && number < 30 && s.decisions.length < 3 && number - (s.decisions.at(-1)?.chapter || -2) >= 4;
+      const allowDecision = !terminal && number >= 2 && number < 30 && number - (s.decisions.at(-1)?.chapter || -2) >= 4;
       const isDecision = allowDecision && (s.decisionChapters || []).includes(number);
       const ctx = { ...this.context(s), number, isDecision, allowDecision, terminal, endingConstraint: number >= 25 ? '必须收束；第30章解决主要冲突' : '依据因果动态安排完结' };
       if (!s.draft || s.draft.number !== number) {
@@ -110,24 +121,38 @@ export class Engine extends EventEmitter {
         this.checkpoint(s, signal);
       }
       const d = s.draft;
+      const fast = !!s.fastMode && !terminal && !isDecision;
+      const repairLimit = fast ? 1 : 2;
       if (!d.body) {
-        s.progress = `第 ${number} 章：整章写作，推进关键事件`;
+        let attachedReview;
+        const onReview = fast ? raw => { attachedReview = raw; } : undefined;
+        s.progress = `第 ${number} 章：${fast ? '快速写作与自查' : '整章写作，推进关键事件'}`;
         d.partial = ''; this.checkpoint(s, signal);
         let lastSave = 0;
-        const body = await this.provider.text(profile, chapterTask + (terminal ? endingPolicy : ''),
+        const body = await this.provider.text(profile, fast ? fastChapterTask(hint) : chapterTask + (terminal ? endingPolicy : ''),
           { ...ctx, plan: d.plan, existingScenes: d.parts, continuation: d.parts.length ? '保留已完成场景的事实，整合并补写为完整一章，返回全文。' : '' },
-          { signal, onFallback:()=>{s.progress='流式响应中断，正在非流式重试一次；已有草稿保留';this.checkpoint(s,signal);}, onToken: token => {
+          { signal, onReview, onFallback:()=>{s.progress='流式响应中断，正在非流式重试一次；已有草稿保留';this.checkpoint(s,signal);}, onToken: token => {
             d.partial += token;
             this.emit(s.id, { type: 'token', number, token });
             if (Date.now() - lastSave > 1200) { this.store.saveStory(s); lastSave = Date.now(); }
           } });
-        this.guard(signal); d.body = body.trim(); d.partial = ''; this.checkpoint(s, signal);
+        this.guard(signal); d.body = body.trim(); d.partial = '';
+        if (attachedReview) {
+          try {
+            const candidate = reviewSchemaFor(s.world).parse(JSON.parse(attachedReview));
+            // Endings, unexpected decisions and invalid ledgers still need a separate audit.
+            if (!candidate.finished && !candidate.decision && !validateTransition(s.world,candidate,number,s.plannedChapters).length)
+              d.selfReview = candidate;
+          } catch { /* A valid chapter can still be reviewed independently. */ }
+        }
+        this.checkpoint(s, signal);
       }
       let review;
       while (true) {
-        s.progress = `第 ${number} 章：检查字数、因果与资源${d.repairs ? `（修订 ${d.repairs}/2）` : ''}`;
+        s.progress = `第 ${number} 章：检查字数、因果与资源${d.repairs ? `（修订 ${d.repairs}/${repairLimit}）` : ''}`;
         this.checkpoint(s, signal);
-        review = await json(reviewTask, { ...this.context(s), number, isDecision, allowDecision, title: d.plan.title, body: storyProse(d.body) }, reviewSchemaFor(s.world));
+        review = (fast && d.selfReview) || await json(reviewTask + hint, { ...this.context(s), number, isDecision, allowDecision, title: d.plan.title, body: storyProse(d.body) }, reviewSchemaFor(s.world));
+        delete d.selfReview;
         review = await this.settleReview(s, review, d.body, profile, signal);
         review = await recoverEndingEvidence(this.provider, profile, storyProse(d.body), review, signal);
         this.guard(signal);
@@ -140,8 +165,8 @@ export class Engine extends EventEmitter {
         if (!allowDecision || review.finished || !review.decision?.major || !review.decision.stakes.trim()) review.decision = null;
         d.issues = issues; this.checkpoint(s, signal);
         if (!issues.length) break;
-        if (d.repairs >= 2) throw new Error(`本章两轮修订后仍未通过：${issues.join('；')}。草稿已保存，可手动重试。`);
-        d.repairs++; d.partial = ''; s.progress = `第 ${number} 章：修订 ${d.repairs}/2`; this.checkpoint(s, signal);
+        if (d.repairs >= repairLimit) throw new Error(`本章${fast?'一':'两'}轮修订后仍未通过：${issues.join('；')}。草稿已保存，可手动重试。`);
+        d.repairs++; d.partial = ''; s.progress = `第 ${number} 章：修订 ${d.repairs}/${repairLimit}`; this.checkpoint(s, signal);
         const endingProblems = endingIssues(d.body, review);
         if (endingProblems.length && issues.length === endingProblems.length) {
           s.progress = '正在定向补齐终局缺项，保留已有正文'; this.checkpoint(s, signal);
@@ -150,7 +175,7 @@ export class Engine extends EventEmitter {
           if (supplemented) { d.body = supplemented; this.checkpoint(s, signal); continue; }
         }
         if (needsChapterContinuation(review)) {
-          s.progress = `第 ${number} 章：保留已有正文，续写被截断的情节（${d.repairs}/2）`; this.checkpoint(s, signal);
+          s.progress = `第 ${number} 章：保留已有正文，续写被截断的情节（${d.repairs}/${repairLimit}）`; this.checkpoint(s, signal);
           const continued = await continueChapter(this.provider,profile,d.body,{...this.context(s),number,plan:d.plan,isDecision,allowDecision,terminal:d.finalizing},review.issues,signal);
           this.guard(signal); d.body=continued; d.partial=''; this.checkpoint(s,signal); continue;
         }
@@ -161,7 +186,15 @@ export class Engine extends EventEmitter {
         } });
         this.guard(signal); d.body = revised.trim(); d.partial = ''; this.checkpoint(s, signal);
       }
-      const chapter = { number, title: d.plan.title, body: d.body, words: countWords(d.body), summary: review.summary, change: review.meaningfulChange, resourceChanges: review.resourceChanges, beforeWorld: s.world, world: review.world, image: null, imagePrompt: '', sources: s.sources, finished: review.finished, ending: review.ending };
+      const chapter = { number, title: d.plan.title, body: d.body, words: countWords(d.body), summary: review.summary, change: review.meaningfulChange, resourceChanges: review.resourceChanges, beforeWorld: s.world, world: review.world, image: null, imagePrompt: '', sources: ctx.sources, finished: review.finished, ending: review.ending };
+      if (dynamic) {
+        const planned = new Map(s.outline.map(c=>[c.number,c]));
+        for (const item of review.remaining) {
+          const prior = planned.get(item.number);
+          if (prior?.researchQuestion && item.title===prior.title && !item.researchQuestion)
+            item.researchQuestion = prior.researchQuestion;
+        }
+      }
       s.world = review.world; s.outline = review.remaining; s.plannedChapters = review.finished ? number : review.remaining.at(-1).number;
       s.draft = null; s.pendingDecision = review.decision ? { ...review.decision, chapter: number } : null;
       if (review.finished) { s.phase = 'evaluation'; s.endingReason = review.endingReason; }
@@ -232,7 +265,7 @@ export class Engine extends EventEmitter {
         s.rewrite = null; s.error = '';
         s.status = s.pendingDecision ? 'waiting_decision' : s.evaluation ? 'completed' : 'paused';
         s.progress = `第 ${d.number} 章已重新生成，后续剧情与世界状态保持一致`;
-        try { await this.store.commitRewrite(s, chapter); }
+        try { s.readRevision = (s.readRevision || 0) + 1; await this.store.commitRewrite(s, chapter); }
         catch { Object.assign(s, this.store.story(s.id)); throw new Error('重写提交失败，原章节仍保留，可重试'); }
         this.emit(s.id, { type: 'chapter', number: d.number }); return;
       }
@@ -271,7 +304,7 @@ export class Engine extends EventEmitter {
           resourceChanges: [...original.resourceChanges, ...review.resourceChanges], finished: true, ending: review.ending, rewrittenAt: new Date().toISOString() };
         s.world = review.world; s.outline = []; s.plannedChapters = d.number; s.endingReason = review.endingReason;
         s.rewrite = null; s.evaluation = null; s.pendingDecision = null; s.phase = 'evaluation'; s.status = 'generating';
-        try { await this.store.commitRewrite(s, chapter); }
+        try { s.readRevision = (s.readRevision || 0) + 1; await this.store.commitRewrite(s, chapter); }
         catch { Object.assign(s, this.store.story(s.id)); throw new Error('终局提交失败，原结尾已保留，可重试'); }
         this.emit(s.id, { type: 'chapter', number: d.number });
         return this.run(s, signal);

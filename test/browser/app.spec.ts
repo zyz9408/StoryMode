@@ -81,10 +81,16 @@ test('管理密钥接入、联网检测、AI 主题及生图列表选择',async(
   await page.getByLabel('Base URL').fill('http://127.0.0.1:3213/management.html');await page.getByPlaceholder('填写管理密钥').fill('management-test');
   await page.getByRole('button',{name:'载入列表'}).click();await expect(page.getByRole('status')).toContainText('已载入 4 个模型');
   await page.getByLabel('从列表选择模型').selectOption('gemini-search');await page.getByRole('button',{name:'保存配置',exact:true}).click();await expect(page.getByRole('status')).toContainText('配置已保存');await expect(page.getByRole('button',{name:'检测联网能力'})).toBeVisible();
+  await page.getByLabel('联网接口模式').selectOption('responses');
+  await page.getByRole('button',{name:'检测联网能力'}).click();
+  await expect(page.getByRole('status')).toContainText('联网成功');
+  await page.getByLabel('联网接口模式').selectOption('auto');
+  await page.getByRole('button',{name:'检测联网能力'}).click();
+  await expect(page.getByRole('status')).toContainText('联网成功');
   await page.getByRole('button',{name:'关闭',exact:true}).click();await page.getByRole('button',{name:'开启新的模拟'}).click();
   await page.getByLabel('开启联网考据',{exact:true}).check();
-  await expect(page.getByLabel('Gemini 考据模型',{exact:true})).toBeVisible();
-  await page.getByLabel('Gemini 考据模型',{exact:true}).selectOption({label:'管理端测试 · gemini-search'});
+  await expect(page.getByLabel('考据模型',{exact:true})).toBeVisible();
+  await page.getByLabel('考据模型',{exact:true}).selectOption({label:'管理端测试 · gemini-search'});
   await page.getByLabel('文字模型',{exact:true}).selectOption({label:'管理端测试 · gemini-search'});
   await page.getByLabel('主题方向').fill('有限资源穿越');await page.getByRole('button',{name:'AI 生成主题',exact:true}).click();
   await expect(page.locator('.idea-card')).toHaveCount(4);await page.locator('.idea-card').first().click();

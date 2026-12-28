@@ -21,11 +21,12 @@ export const profileSchema = z.object({
   stream: z.boolean().default(true),
   authMode: z.enum(['api', 'management']).default('api'),
   purpose: z.enum(['text', 'research', 'image']).default('text'),
+  researchMode: z.enum(['auto', 'responses', 'chat', 'gemini']).default('auto'),
   imageMode: z.enum(['auto', 'images', 'gemini']).default('auto'),
 });
 export const topicsSchema = z.object({ topics: z.array(z.object({ title: text.max(100), event: text.max(1500), angle: text.max(500) })).min(3).max(6) });
 export const protagonistSchema = z.object({ name: z.string().trim().max(80).default(''), appearance: z.string().trim().max(2000).default(''), personality: z.string().trim().max(2000).default(''), background: z.string().trim().max(3000).default('') });
-export const createSchema = z.object({ name: text.max(80), event: text.max(4000), textProfile: text, imageProfile: z.string().default(''), imageModel: z.string().max(160).default(''), researchProfile: z.string().default(''), offline: z.boolean().default(true), protagonist: protagonistSchema.default(() => ({ name:'', appearance:'', personality:'', background:'' })), autoImages: z.boolean().default(true), presetId:z.string().max(100).default(''), presetEnabled:z.boolean().default(false) });
+export const createSchema = z.object({ name: text.max(80), event: text.max(4000), textProfile: text, imageProfile: z.string().default(''), imageModel: z.string().max(160).default(''), researchProfile: z.string().default(''), offline: z.boolean().default(true), dynamicResearch:z.boolean().default(false), fastMode:z.boolean().default(false), protagonist: protagonistSchema.default(() => ({ name:'', appearance:'', personality:'', background:'' })), autoImages: z.boolean().default(true), presetId:z.string().max(100).default(''), presetEnabled:z.boolean().default(false) });
 export const setupSchema = z.object({
   title: text.max(100), kind: z.enum(['穿越', '历史改写', '其他']), era: text, location: text, identity: text,
   goal: text, resources: text, assumptions: text,
@@ -39,8 +40,8 @@ export const worldSchema = z.object({
 });
 export const outlineSchema = z.object({
   plannedChapters: z.number().int().min(1).max(30),
-  outline: z.array(z.object({ number: z.number().int().min(1).max(30), title: text, purpose: text })).min(1).max(30),
-  decisionChapters: z.array(z.number().int().min(2).max(29)).max(6).default([]), world: worldSchema,
+  outline: z.array(z.object({ number: z.number().int().min(1).max(30), title: text, purpose: text, researchQuestion: z.string().trim().max(500).nullish() })).min(1).max(30),
+  decisionChapters: z.array(z.number().int().min(2).max(29)).default([]), world: worldSchema,
 }).superRefine((v, ctx) => {
   if (v.outline.length !== v.plannedChapters || v.outline.some((c, i) => c.number !== i + 1)) ctx.addIssue({ code: 'custom', message: '大纲必须连续且与计划章数一致' });
   if (new Set(v.decisionChapters).size !== v.decisionChapters.length) ctx.addIssue({ code: 'custom', message: '决策章节不能重复' });
@@ -61,7 +62,7 @@ export const reviewSchema = z.object({
   resourceChanges: z.array(z.object({ id: text, delta: z.number(), reason: text })),
   finished: z.boolean(), endingReason: z.string(),
   ending: endingSchema,
-  remaining: z.array(z.object({ number: z.number().int().min(1).max(30), title: text, purpose: text })).max(29),
+  remaining: z.array(z.object({ number: z.number().int().min(1).max(30), title: text, purpose: text, researchQuestion: z.string().trim().max(500).nullish() })).max(29),
   decision: z.object({ question: text, options: z.array(proseEntry).min(2).max(4), major: z.boolean().default(false), stakes: z.string().default('') }).nullable(),
 });
 export const rewriteReviewSchema = z.object({ passed: z.boolean(), issues: z.array(proseEntry), ending: endingSchema });

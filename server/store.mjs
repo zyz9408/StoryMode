@@ -83,8 +83,21 @@ export class Store {
       return full ? s : { id: s.id, title: s.title, event: s.event, name: s.name, status: s.status, grounding: s.grounding, updated: s.updated, created: s.created, count: this.db.prepare('SELECT count(*) AS n FROM chapters WHERE story_id=?').get(s.id).n };
     });
   }
+  chapterCount(id) { return this.db.prepare('SELECT count(*) AS n FROM chapters WHERE story_id=?').get(id).n; }
+  chapterPage(id, from, limit=4) {
+    return this.db.prepare('SELECT data FROM chapters WHERE story_id=? AND number>=? ORDER BY number LIMIT ?').all(id,from,limit).map(r=>JSON.parse(r.data));
+  }
+  chapterIndex(id) {
+    if (this.indexCache?.id !== id) {
+      const rows = this.db.prepare("SELECT number, json_extract(data,'$.title') AS title, json_extract(data,'$.image') AS image, json_extract(data,'$.resourceChanges') AS changes FROM chapters WHERE story_id=? ORDER BY number").all(id);
+      const index = rows.map(({number,title,image,changes},i)=>({number,title,image,resourceChanges:i===rows.length-1 ? JSON.parse(changes || '[]') : []}));
+      this.indexCache = {id,index};
+    }
+    return this.indexCache.index;
+  }
   chapters(id) { return this.db.prepare('SELECT data FROM chapters WHERE story_id=? ORDER BY number').all(id).map(r => JSON.parse(r.data)); }
   commitChapter(story, chapter) {
+    this.indexCache = null;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.db.prepare('INSERT INTO chapters VALUES(?,?,?)').run(story.id, chapter.number, JSON.stringify(chapter));
@@ -92,7 +105,8 @@ export class Store {
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
   }
   saveImage(id, number, image, imagePrompt) {
-    const c = this.chapters(id).find(c => c.number === number);
+    this.indexCache = null;
+    const c = this.chapterPage(id,number,1).find(c => c.number === number);
     if (!c) throw new Error('章节尚未完成');
     c.image = image; c.imagePrompt = imagePrompt;
     this.db.prepare('UPDATE chapters SET data=? WHERE story_id=? AND number=?').run(JSON.stringify(c), id, number);
@@ -103,6 +117,7 @@ export class Store {
     this.db.prepare('INSERT INTO illustrations VALUES(?,?,?) ON CONFLICT(story_id,target) DO UPDATE SET data=excluded.data').run(job.storyId, job.target, JSON.stringify(job));
   }
   commitRewrite(story, chapter) {
+    this.indexCache = null;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       // Preserve an illustration that may have finished while rewriting.
@@ -114,6 +129,7 @@ export class Store {
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
   }
   restartFrom(story, number) {
+    this.indexCache = null;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.db.prepare('DELETE FROM chapters WHERE story_id=? AND number>=?').run(story.id, number);
@@ -122,6 +138,7 @@ export class Store {
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
   }
   deleteStory(id) {
+    this.indexCache = null;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.db.prepare('DELETE FROM illustrations WHERE story_id=?').run(id);

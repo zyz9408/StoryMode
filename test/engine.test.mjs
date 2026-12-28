@@ -183,10 +183,10 @@ test('旧版已写场景整合进入整章生成，不丢弃检查点事实',asy
   assert.deepEqual(call.context.existingScenes,['旧稿已发生的重要事实']);
 });
 
-test('模型每章都提出重大决策时，仍限制间隔和总次数',async t=>{
+test('模型每章提出重大决策时保留间隔，允许第四次重大决策',async t=>{
   const h=await harness(t,{everyDecision:true});await finish(h);
   const s=h.store.story(h.id);assert.equal(s.status,'completed',s.error);
-  assert.deepEqual(s.decisions.map(d=>d.chapter),[2,6,10]);assert.equal(s.pendingDecision,null);
+  assert.deepEqual(s.decisions.map(d=>d.chapter),[2,6,10,14]);assert.equal(s.pendingDecision,null);
 });
 
 test('模型在连续审核中漏掉世界描述列表仍完成15章，不丢失既有状态',async t=>{
@@ -301,4 +301,55 @@ test('带规划标签的章节正常完成，审核仅收到正文而存档保�
   assert.match(h.store.chapters(h.id)[0].body,/<konatan_planning~/);
   const calls=h.mock.calls.filter(c=>c.body.messages).map(c=>JSON.parse(c.body.messages.at(-1).content));
   for(const call of calls.filter(c=>c.task.startsWith('严格审核')))assert.ok(!call.context.body.includes('konatan_planning'));
+});
+
+test('快速生成合并普通章自查，独立审核终章，显示正文不泄漏分隔符',async t=>{
+  const h=await harness(t,{ending:3,combined:true,noDecisions:true});
+  const story=h.store.story(h.id);
+  h.store.saveStory({...story,fastMode:true});
+  let live='';h.engine.on(h.id,e=>{if(e.type==='token')live+=e.token;});
+  await finish(h);
+  const done=h.store.story(h.id);
+  assert.equal(done.status,'completed',done.error);
+  assert.equal(done.world.resources[0].quantity,2397);
+  const tasks=h.mock.calls.map(c=>JSON.parse(c.body.messages.at(-1).content).task);
+  assert.equal(tasks.filter(task=>task.startsWith('严格审核')).length,1);
+  assert.equal(tasks.filter(task=>task.includes('<<<STORYMODE_REVIEW>>>')).length,2);
+  assert.ok(live.length>9000 && !live.includes('STORYMODE_REVIEW'));
+  assert.ok(h.store.chapters(h.id).every(c=>!c.body.includes('STORYMODE_REVIEW')));
+});
+test('快速模式自查损坏时保留正文并独立审核，不重写正文',async t=>{
+  const h=await harness(t,{ending:2,combined:'invalid',stream:false});
+  h.store.saveStory({...h.store.story(h.id),fastMode:true});
+  await finish(h);
+  const done=h.store.story(h.id);
+  assert.equal(done.status,'completed',done.error);
+  const tasks=h.mock.calls.map(c=>JSON.parse(c.body.messages.at(-1).content).task);
+  assert.equal(tasks.filter(task=>task.startsWith('严格审核')).length,2);
+  assert.equal(tasks.filter(task=>task.startsWith('写完整一章')).length,2);
+  assert.ok(!h.store.chapters(h.id)[0].body.includes('STORYMODE_REVIEW'));
+});
+test('动态考据失败后从原章重试，成功后不重复查询相同问题',async t=>{
+  const question='江陵当时的水路运输条件？';
+  const h=await harness(t,{ending:3,chapterQuestion:question});
+  const s=h.store.story(h.id);
+  h.store.saveStory({...s,offline:false,researchProfile:s.textProfile,dynamicResearch:true});
+  const original=h.engine.provider.research.bind(h.engine.provider);
+  let failed=false;
+  h.engine.provider.research=async(p,q,opts)=>{
+    if(q===question && !failed){failed=true;throw new Error('补查失败');}
+    return original(p,q,opts);
+  };
+  await h.engine.start(h.id);
+  assert.equal(h.store.story(h.id).error,'补查失败');
+  assert.equal(h.store.chapterCount(h.id),1);
+  await finish(h);
+  const done=h.store.story(h.id);
+  assert.equal(done.status,'completed',done.error);
+  assert.equal(done.researchNotes.length,2);
+  assert.equal(done.researchNotes[1].chapter,2);
+  assert.equal(done.sources.length,1);
+  assert.equal(h.mock.calls.filter(c=>c.body.tools).length,2);
+  const tasks=h.mock.calls.filter(c=>c.body.messages).map(c=>JSON.parse(c.body.messages.at(-1).content));
+  assert.equal(tasks.find(c=>c.task.startsWith('写完整一章') && c.context.number===2).context.research[1].query,question);
 });

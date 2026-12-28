@@ -1,3 +1,4 @@
+import { researchStatus } from './research.mjs';
 import { z } from 'zod';
 import { normalizeBaseUrl, prepareTextRequest } from './provider.mjs';
 import { importPreset, importRegex, exportPreset, presetSchema } from './presets.mjs';
@@ -8,28 +9,54 @@ import { profileSchema, createSchema, setupSchema, text, topicsSchema, protagoni
 
 // Shared by the local HTTP service and the browser runtime.
 export function registerRoutes(app, { store, engine, provider, imagery, storyLocks, runtimePid = 0, deleteImages = async () => 0 }) {
+  let presetRevision = 0;
   const get = id => { const s = store.story(id); if (!s) throw Object.assign(new Error('模拟不存在'), { statusCode: 404 }); return s; };
   const idle = id => { if (engine.jobs.has(id)) throw new Error('请先暂停正在运行的任务'); };
   const launch = id => { engine.start(id); };
   const profilesExist = s => {
     const ids = new Set(store.profiles().map(p => p.id));
     if (s.presetId && !store.preset(s.presetId)) throw new Error('选择的预设不存在');
-    if (s.offline === false && !s.researchProfile) throw new Error('开启联网考据时请选择 Gemini 考据模型');
+    if (s.offline === false && !s.researchProfile) throw new Error('开启联网考据时请选择考据模型');
     if (![s.textProfile, s.imageProfile, ...(s.offline === false ? [s.researchProfile] : [])].filter(Boolean).every(id => ids.has(id))) throw new Error('选择的模型配置不存在');
   };
   app.get('/api/health', async () => ({ ok: true, app: 'storymode', pid: runtimePid }));
   app.get('/api/profiles', async () => store.profiles());
-  app.post('/api/profiles', async req => { const p = profileSchema.parse(req.body); p.baseUrl = normalizeBaseUrl(p.baseUrl); return store.saveProfile(p); });
+  app.post('/api/profiles', async req => {
+    const p = profileSchema.parse(req.body);
+    p.baseUrl = normalizeBaseUrl(p.baseUrl);
+    const previous = p.id && store.profiles().find(profile => profile.id === p.id);
+    if (previous?.hasKey && !p.apiKey && normalizeBaseUrl(previous.baseUrl) !== p.baseUrl)
+      throw new Error('更换供应商地址后请重新填写密钥，避免将原密钥发送到其他站点');
+    return store.saveProfile(p);
+  });
   app.post('/api/profiles/:id/models', async req => ({ models: await provider.models(await store.profile(req.params.id)) }));
-  app.post('/api/profiles/:id/test', async req => {
-    const { kind } = z.object({ kind: z.enum(['text', 'research']).default('text') }).parse(req.body || {});
-    const p = await store.profile(req.params.id);
+  async function testProfile(p, kind) {
+    if (kind === 'models') return { models: await provider.models(p) };
     if (kind === 'research') {
       const result = await provider.research(p, '搜索并核实 Python 官方下载页面的信息，注明来源');
-      return { ok: true, message: `联网成功，已验证 ${result.sources.length} 个来源`, sources: result.sources };
+      return { ok: true, message: `联网成功，收到 ${result.sources.length} 个网页来源`, sources: result.sources, evidence: result.evidence, queries: result.queries };
     }
     await provider.text(p, '连接测试，请仅回答连接成功。', {});
     return { ok: true, message: '文字模型连接成功' };
+  }
+  app.post('/api/profiles/:id/test', async req => {
+    const { kind } = z.object({ kind: z.enum(['text','research']).default('text') }).parse(req.body || {});
+    return testProfile(await store.profile(req.params.id), kind);
+  });
+  // Probe drafts without writing even temporary profiles or replacing credentials.
+  app.post('/api/profiles/probe', async req => {
+    const { kind, profile } = z.object({
+      kind: z.enum(['models','text','research']),
+      profile: profileSchema.omit({name:true}),
+    }).parse(req.body);
+    profile.baseUrl = normalizeBaseUrl(profile.baseUrl);
+    if (profile.id && !profile.apiKey) {
+      const saved = await store.profile(profile.id);
+      if (saved.apiKey && (profile.baseUrl !== normalizeBaseUrl(saved.baseUrl) || profile.authMode !== (saved.authMode || 'api')))
+        throw new Error('测试其他地址或鉴权方式时请重新填写密钥');
+      profile.apiKey = saved.apiKey;
+    }
+    return testProfile(profile, kind);
   });
   app.get('/api/presets', async () => store.presets());
   app.post('/api/presets/import', { bodyLimit:Number.MAX_SAFE_INTEGER }, async req => {
@@ -38,6 +65,7 @@ export function registerRoutes(app, { store, engine, provider, imagery, storyLoc
   });
   app.post('/api/presets/:id', { bodyLimit:Number.MAX_SAFE_INTEGER }, async req => {
     if (!store.preset(req.params.id)) throw new Error('预设不存在');
+    presetRevision++;
     const preset = presetSchema.parse({ ...req.body, id:req.params.id }); return store.savePreset(preset);
   });
   app.post('/api/presets/:id/delete', async req => {
@@ -65,6 +93,7 @@ export function registerRoutes(app, { store, engine, provider, imagery, storyLoc
   app.post('/api/presets/:id/regex/import', {bodyLimit:Number.MAX_SAFE_INTEGER}, async req=>{
     const preset=store.preset(req.params.id); if (!preset) throw new Error('预设不存在');
     const {source,filename} = z.object({source:z.string(),filename:z.string().default('导入正则')}).parse(req.body);
+    presetRevision++;
     return store.savePreset(presetSchema.parse({...preset,regexScripts:[...(preset.regexScripts || []),...importRegex(source,filename)]}));
   });
   app.get('/api/presets/:id/export', async (req, reply) => {
@@ -87,10 +116,28 @@ export function registerRoutes(app, { store, engine, provider, imagery, storyLoc
     const input = createSchema.parse(req.body); profilesExist(input);
     const s = store.create(input); launch(s.id); return { id: s.id };
   });
-  app.get('/api/stories/:id', async req => {
-    const story=get(req.params.id), preset=store.activePreset(story), chapters=store.chapters(story.id);
+  // Keep the original full endpoint for clients. The reader refreshes the
+  // directory independently and only renders the requested range of prose.
+  const display = (story, chapters, count) => {
+    const preset=store.activePreset(story);
     const environment=createMacroEnvironment({...story,player:story.name,macroState:structuredClone(engine.macroState(story))});
-    return {...story,chapters:chapters.map((chapter,index)=>({...chapter,displayBody:applyRegex(chapter.body,preset?.regexScripts,2,{isMarkdown:true,depth:chapters.length-index-1,substitute:environment.substitute})})),illustrations:store.illustrations(story.id),running:engine.jobs.has(story.id)};
+    return chapters.map(c=>({...c,displayBody:applyRegex(c.body,preset?.regexScripts,2,{isMarkdown:true,depth:count-c.number,substitute:environment.substitute})}));
+  };
+  app.get('/api/stories/:id', async req => {
+    const story=get(req.params.id), chapters=store.chapters(story.id);
+    return {...story,chapters:display(story,chapters,chapters.length),illustrations:store.illustrations(story.id),running:engine.jobs.has(story.id)};
+  });
+  app.get('/api/stories/:id/reader', async req => {
+    const story=get(req.params.id), chapters=store.chapterIndex(story.id);
+    const renderKey = [story.readRevision || 0,story.presetEnabled && story.presetId,presetRevision];
+    if (store.activePreset(story)?.regexScripts.some(r=>!r.disabled && r.markdownOnly)) renderKey.push(chapters.length);
+    return {...story,renderKey:renderKey.join(':'),chapters,illustrations:store.illustrations(story.id),running:engine.jobs.has(story.id)};
+  });
+  app.get('/api/stories/:id/read/:from', async req => {
+    const story=get(req.params.id), from=z.coerce.number().int().positive().parse(req.params.from);
+    const page=store.chapterPage(story.id,from);
+    return display(story,page,store.chapterCount(story.id)).map(({number,displayBody,summary,words,world,imagePrompt})=>
+      ({number,displayBody,summary,words,world:{characters:world.characters},imagePrompt}));
   });
   app.post('/api/stories/:id/confirm', async req => {
     const s = get(req.params.id); idle(s.id);
@@ -107,12 +154,16 @@ export function registerRoutes(app, { store, engine, provider, imagery, storyLoc
   });
   app.post('/api/stories/:id/config', async req => {
     const s = get(req.params.id); idle(s.id);
-    const config = z.object({ textProfile: text, researchProfile: z.string().default(s.researchProfile || ''), offline: z.boolean().default(s.offline !== false), imageProfile: z.string(), imageModel: z.string().max(160).default(''), autoImages: z.boolean().default(true) }).parse(req.body);
-    profilesExist(config); storyLocks.add(s.id);
+    const config = z.object({ textProfile: text, researchProfile: z.string().default(s.researchProfile || ''), offline: z.boolean().default(s.offline !== false), dynamicResearch:z.boolean().default(!!s.dynamicResearch), fastMode:z.boolean().default(!!s.fastMode), imageProfile: z.string(), imageModel: z.string().max(160).default(''), autoImages: z.boolean().default(true) }).parse(req.body);
+    profilesExist(config);
+    const imagesChanged = config.imageProfile !== s.imageProfile || config.imageModel !== (s.imageModel || '') || config.autoImages !== (s.autoImages !== false);
+    storyLocks.add(s.id);
     try {
-      await imagery.pause(s.id);
-      Object.assign(s, config); store.saveStory(s);
-      if (s.autoImages) {
+      if (imagesChanged) await imagery.pause(s.id);
+      Object.assign(s, config);
+      s.grounding = s.offline ? 'model' : s.researchNotes.length ? 'verified' : 'pending';
+      store.saveStory(s);
+      if (imagesChanged && s.autoImages) {
         const portrait = store.illustrations(s.id).find(j => j.target === 'portrait');
         if (Object.values(s.protagonist || {}).some(Boolean) && !portrait?.image) imagery.enqueue(s.id, 'portrait', { force:true });
         imagery.fill(s.id);
@@ -149,10 +200,18 @@ export function registerRoutes(app, { store, engine, provider, imagery, storyLoc
       const world = target?.beforeWorld || chapters.find(c => c.number === number - 1)?.world;
       if (!world) throw new Error('该章节缺少开篇世界检查点，无法安全重新推演');
       await imagery.pause(id);
+      // Chapter-specific research belongs to this branch. Keep background
+      // sources and any earlier citations that are still in use.
+      const dropped = s.researchNotes.filter(n=>n.chapter>=number);
+      s.researchNotes = s.researchNotes.filter(n=>!n.chapter || n.chapter<number);
+      const stale = new Set(dropped.flatMap(n=>n.sourceUrls || []));
+      for (const n of s.researchNotes) for (const url of n.sourceUrls || []) stale.delete(url);
+      s.sources = s.sources.filter(ref=>!stale.has(ref.url));
       Object.assign(s, { world, regeneration: { from:number, instruction }, rewrite:null,
         decisions:s.decisions.filter(d => d.chapter < number), pendingDecision:null,
         evaluation:null, endingReason:'', draft:null, outline:[], decisionChapters:[],
         phase:'reoutline', status:'preparing', error:'', progress:`正在从第 ${number} 章重新推演` });
+      s.readRevision = (s.readRevision || 0) + 1;
       await store.restartFrom(s, number);
       await deleteImages(id, number);
       engine.emit(id, { type:'state', status:s.status, progress:s.progress }); launch(id);
@@ -231,7 +290,7 @@ export function registerRoutes(app, { store, engine, provider, imagery, storyLoc
   });
   app.get('/api/stories/:id/export', async (req, reply) => {
     const s = get(req.params.id), chapters = store.chapters(s.id);
-    const parts = [`# ${s.title}`, `玩家：${s.name}\n\n事件：${s.event}\n\n模式：模型直接推演（应用不主动搜索）\n\n状态：${s.status}`];
+    const parts = [`# ${s.title}`, `玩家：${s.name}\n\n事件：${s.event}\n\n模式：${researchStatus(s)}\n\n状态：${s.status}`];
     if (s.protagonist) parts.push('## 主角设定\n\n' + Object.entries(s.protagonist).filter(([,v]) => v).map(([k,v]) => `${k}：${v}`).join('\n\n'));
     if (s.setup) parts.push('## 开局设定\n\n' + Object.entries(s.setup).map(([k,v]) => `${k}：${v}`).join('\n\n'));
     for (const c of chapters) parts.push(`## 第 ${c.number} 章 ${c.title}\n\n${c.body}`);

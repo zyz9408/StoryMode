@@ -1,6 +1,15 @@
 import { presetSchema } from '../../server/presets.mjs';
 const clone = value => value == null ? value : structuredClone(value);
 const tables = ['profiles','presets','stories','chapters','illustrations','images','preferences'];
+function directoryEntry({number,title,image,resourceChanges}) {
+  return {number,title,image,resourceChanges:resourceChanges || [],unloaded:true};
+}
+function requestValue(request) {
+  return new Promise((resolve,reject)=>{
+    request.onsuccess=()=>resolve(request.result);
+    request.onerror=()=>reject(request.error);
+  });
+}
 export class BrowserStore {
   static async open() {
     const name = 'storymode-pages-v1:' + location.pathname.replace(/index\.html$/, '');
@@ -10,26 +19,47 @@ export class BrowserStore {
       r.onsuccess = () => resolve(r.result); r.onerror = () => reject(new Error('无法打开浏览器数据库，请允许网站存储。'));
     });
     const store = new BrowserStore(db,name);
-    await Promise.all(tables.map(async table => {
+    await Promise.all(tables.filter(t=>t!=='chapters').map(async table => {
       const tx = db.transaction(table), source = tx.objectStore(table);
       const rows = await new Promise((resolve,reject) => { const out=[]; const r=source.openCursor(); r.onsuccess=()=>{const c=r.result;if(c){out.push([c.key,c.value]);c.continue();}else resolve(out);};r.onerror=()=>reject(r.error); });
       store.data[table] = new Map(rows);
     }));
+    // Keep schema v2 and original chapter records. Older saves need one index
+    // pass. Normal opens read the directory and fetch prose only when needed.
+    const keys=await requestValue(db.transaction('chapters').objectStore('chapters').getAllKeys());
+    store.data.chapters=new Map();
+    const missing=[];
+    for(const key of keys) {
+      const entry=store.data.preferences.get('chapter:'+key);
+      if(entry)store.data.chapters.set(key,entry);
+      else missing.push(key);
+    }
+    if(missing.length) {
+      const table=db.transaction('chapters').objectStore('chapters');
+      const entries=await Promise.all(missing.map(async key=>[key,directoryEntry(await requestValue(table.get(key)))]));
+      for(const [key,row] of entries)store.data.chapters.set(key,row);
+      await store.write(entries.map(([key,row])=>['preferences','chapter:'+key,row]));
+    }
     for (const s of store.listStories(true)) if (['preparing','generating'].includes(s.status)) {
       s.status='paused';s.progress='页面已重新打开，可从检查点继续';store.saveStory(s);
     }
     for (const j of store.data.illustrations.values()) if (['pending','running'].includes(j.status)) {
       j.status='paused';j.error='页面已重新打开，可重试插图';store.saveIllustration(j);
     }
-    await store.flush(); return store;
+    await store.flush();
+    await store.removeUnusedImages();
+    return store;
   }
   constructor(db,name) { this.db=db;this.name=name;this.data={};this.pending=new Set();this.error=null;this.urls=new Map(); }
   key(id) { return this.name + ':key:' + id; }
   write(changes) {
     if (this.error) throw this.error;
     const promise = new Promise((resolve,reject) => {
-      const tx=this.db.transaction([...new Set(changes.map(c=>c[0]))],'readwrite');
-      for (const [table,key,value] of changes) {
+      const index=changes.filter(([table])=>table==='chapters').map(([,key,value])=>
+        ['preferences','chapter:'+key,value===undefined ? undefined : directoryEntry(value)]);
+      const writes=[...changes,...index];
+      const tx=this.db.transaction([...new Set(writes.map(c=>c[0]))],'readwrite');
+      for (const [table,key,value] of writes) {
         const source=tx.objectStore(table); if(value===undefined)source.delete(key);else source.put(clone(value),key);
       }
       tx.oncomplete=()=>resolve();tx.onabort=tx.onerror=()=>reject(new Error('浏览器保存失败，可能空间不足。请先导出已有故事，再清理空间并刷新。'));
@@ -67,7 +97,46 @@ export class BrowserStore {
   }
   saveStory(s) { s.updated=new Date().toISOString();this.put('stories',s.id,s); }
   story(id) { return clone(this.data.stories.get(id))||null; }
-  listStories(full=false) { return [...this.data.stories.values()].sort((a,b)=>b.updated.localeCompare(a.updated)).map(s=>full?clone(s):{id:s.id,title:s.title,event:s.event,name:s.name,status:s.status,grounding:s.grounding,updated:s.updated,created:s.created,count:this.chapters(s.id).length}); }
+  listStories(full=false) { return [...this.data.stories.values()].sort((a,b)=>b.updated.localeCompare(a.updated)).map(s=>full?clone(s):{id:s.id,title:s.title,event:s.event,name:s.name,status:s.status,grounding:s.grounding,updated:s.updated,created:s.created,count:this.chapterCount(s.id)}); }
+  async ensureChapters(id,from=1,limit=Infinity) {
+    const pending=[];
+    for(let n=from;n<from+limit;n++) {
+      const key=id+':'+n, row=this.data.chapters.get(key);
+      if(!row)break;
+      if(row.unloaded)pending.push([key,row]);
+    }
+    if(!pending.length)return;
+    const table=this.db.transaction('chapters').objectStore('chapters');
+    await Promise.all(pending.map(async ([key,row])=>{
+      const chapter=await requestValue(table.get(key));
+      if(this.data.chapters.get(key)!==row)return;
+      if(!chapter)throw new Error('章节数据已变化，请重新打开故事');
+      this.data.chapters.set(key,chapter);
+    }));
+  }
+  chapterCount(id) {
+    let count=0;
+    while(this.data.chapters.has(id+':'+(count+1)))count++;
+    return count;
+  }
+  chapterPage(id,from,limit=4) {
+    const chapters=[];
+    for(let n=from;n<from+limit;n++) {
+      const c=this.data.chapters.get(id+':'+n);
+      if(!c)break;
+      chapters.push(clone(c));
+    }
+    return chapters;
+  }
+  chapterIndex(id) {
+    const index=[];
+    for(let n=1;this.data.chapters.has(id+':'+n);n++) {
+      const {number,title,image}=this.data.chapters.get(id+':'+n);
+      index.push({number,title,image,resourceChanges:[]});
+    }
+    if(index.length)index.at(-1).resourceChanges=clone(this.data.chapters.get(id+':'+index.length).resourceChanges || []);
+    return index;
+  }
   chapters(id) { return [...this.data.chapters.entries()].filter(([key])=>key.startsWith(id+':')).map(([,v])=>clone(v)).sort((a,b)=>a.number-b.number); }
   async commitChapter(s,c) {
     const key=s.id+':'+c.number;if(this.data.chapters.has(key))throw new Error('章节已提交');
@@ -80,7 +149,7 @@ export class BrowserStore {
     await this.write([['stories',s.id,s],['chapters',s.id+':'+c.number,c]]);
     this.data.stories.set(s.id,clone(s));this.data.chapters.set(s.id+':'+c.number,clone(c));
   }
-  saveImage(id,number,image,imagePrompt) { const c=this.chapters(id).find(c=>c.number===number);if(!c)throw new Error('章节不存在');Object.assign(c,{image,imagePrompt});this.put('chapters',id+':'+number,c);return c; }
+  saveImage(id,number,image,imagePrompt) { const c=this.chapterPage(id,number,1)[0];if(!c)throw new Error('章节不存在');Object.assign(c,{image,imagePrompt});this.put('chapters',id+':'+number,c);return c; }
   illustrations(id) { return clone([...this.data.illustrations.values()].filter(j=>j.storyId===id)); }
   saveIllustration(j) { this.put('illustrations',j.storyId+':'+j.target,j); }
   async restartFrom(s, number) {
@@ -103,9 +172,55 @@ export class BrowserStore {
     for(const table of ['chapters','illustrations','images']) for(const [key,value] of this.data[table]) if(key.startsWith(id+':')||value.storyId===id)changes.push([table,key,undefined]);
     this.write(changes);for(const [table,key]of changes){this.data[table].delete(key);if(this.urls.has(key)){URL.revokeObjectURL(this.urls.get(key));this.urls.delete(key);}}
   }
-  async writeImage(id,target,{bytes,ext}) {
-    const key=id+':'+crypto.randomUUID(),blob=new Blob([bytes],{type:ext==='jpg'?'image/jpeg':'image/'+ext});
-    await this.put('images',key,{storyId:id,blob});return 'browser-image:'+key;
+  async removeUnusedImages() {
+    // Older versions left detached image blobs after a replacement. Only
+    // remove app-owned blobs with no chapter or illustration reference.
+    const used = new Set();
+    for(const table of ['chapters','illustrations'])
+      for(const row of this.data[table].values())if(row.image)used.add(row.image);
+    const changes=[];
+    for(const [key,row] of this.data.images)
+      if(row.storyId && key.startsWith(row.storyId+':') && !used.has('browser-image:'+key))
+        changes.push(['images',key,undefined]);
+    if(changes.length) {
+      // Confirm against the source records before removing legacy blobs, even
+      // if another version of the app wrote a chapter without updating its index.
+      const ids=new Set(changes.map(([,key])=>this.data.images.get(key).storyId));
+      for(const id of ids)await this.ensureChapters(id);
+      for(const row of this.data.chapters.values())if(row.image)used.add(row.image);
+      const detached=changes.filter(([,key])=>!used.has('browser-image:'+key));
+      if(detached.length)await this.applyImageChanges(detached);
+    }
+  }
+  async applyImageChanges(changes) {
+    await this.write(changes);
+    for(const [table,key,value] of changes) {
+      if(value===undefined)this.data[table].delete(key);
+      else this.data[table].set(key,clone(value));
+      if(table==='images' && this.urls.has(key)) {
+        URL.revokeObjectURL(this.urls.get(key));
+        this.urls.delete(key);
+      }
+    }
+  }
+  async commitImage(job,{bytes,ext}) {
+    const id=job.storyId, slot=id+':'+job.target;
+    const key=id+':'+crypto.randomUUID();
+    const blob=new Blob([bytes],{type:ext==='jpg'?'image/jpeg':'image/'+ext});
+    const image='browser-image:'+key;
+    const changes=[['images',key,{storyId:id,blob}],['illustrations',slot,{...job,image}]];
+    const replaced=new Set([job.image]);
+    if(job.target!=='portrait') {
+      const current=this.data.chapters.get(slot);
+      if(!current)throw new Error('章节不存在');
+      replaced.add(current.image);
+      changes.push(['chapters',slot,{...current,image,imagePrompt:job.prompt || ''}]);
+    }
+    for(const table of ['chapters','illustrations'])
+      for(const [other,row] of this.data[table])if(other!==slot)replaced.delete(row.image);
+    for(const ref of replaced)if(ref?.startsWith('browser-image:'+id+':'))changes.push(['images',ref.slice(14),undefined]);
+    // The blob, both references and old blob removal commit or roll back together.
+    await this.applyImageChanges(changes);
   }
   async readImage(image) { const record=this.data.images.get(image.replace('browser-image:',''));if(!record)throw new Error('立绘不存在');return {bytes:new Uint8Array(await record.blob.arrayBuffer()),mimeType:record.blob.type}; }
   imageUrl(image) {
