@@ -6,7 +6,7 @@ import { resolve } from 'node:path';
 import { Store } from '../server/store.mjs';
 import { Provider } from '../server/provider.mjs';
 import { Engine } from '../server/engine.mjs';
-import { countWords, validateTransition, worldSchema, narrativeIssues, endingIssues } from '../server/schema.mjs';
+import { countWords, validateTransition, worldSchema, narrativeIssues, endingIssues, reoutlineSchema } from '../server/schema.mjs';
 import { startMock, fixture, world, endingEvidence } from './mock-provider.mjs';
 
 const crypto={protect:async s=>'test:'+s,unprotect:async s=>s.slice(5)};
@@ -35,14 +35,31 @@ test('实际 HTTP 模拟接口：15 章、三次决策、资源与评价完整�
   assert.ok(chapters.every(c=>c.words>=3000));assert.equal(s.evaluation.dimensions.length,6);
   assert.ok(h.mock.calls.every(c=>c.path==='/v1/chat/completions'&&!c.body.tools&&!c.body.web_search_options));
 });
-test('历史改写采用历史人物中心，并支持非流式生成至30章上限',async t=>{
-  const h=await harness(t,{ending:30,stream:false,event:'假如关羽没有死，三国会如何发展'});
+test('历史改写采用历史人物中心，并支持非流式生成超过30章并完整完结',async t=>{
+  const h=await harness(t,{ending:35,stream:false,event:'假如关羽没有死，三国会如何发展'});
   assert.equal(h.store.story(h.id).setup.kind,'历史改写');await finish(h);
-  assert.equal(h.store.story(h.id).status,'completed',h.store.story(h.id).error);assert.equal(h.store.chapters(h.id).length,30);
+  assert.equal(h.store.story(h.id).status,'completed',h.store.story(h.id).error);assert.equal(h.store.chapters(h.id).length,35);
 });
 test('根据故事收束动态缩短最初20章大纲，而非固定章数',async t=>{
   const h=await harness(t,{initialPlanned:20,ending:15});await finish(h);
   assert.equal(h.store.story(h.id).status,'completed');assert.equal(h.store.story(h.id).plannedChapters,15);
+});
+
+test('模型不断延后终章时停止修订，保留草稿而不无限续写',async t=>{
+  const h=await harness(t,{initialPlanned:3,ending:6,noDecisions:true});await finish(h);
+  const s=h.store.story(h.id);
+  assert.equal(s.status,'failed');assert.match(s.error,/不得延后/);
+  assert.equal(s.plannedChapters,3);assert.equal(h.store.chapters(h.id).length,0);
+  assert.ok(s.draft.body);assert.equal(s.draft.repairs,2);
+});
+
+test('超过30章可继续推进，后续大纲仍必须连续且不得推迟终点',()=>{
+  const review=fixture('严格审核',{number:31,world,isDecision:false},{ending:35});
+  assert.deepEqual(validateTransition(world,review,31,35),[]);
+  assert.ok(validateTransition(world,review,31,34).some(x=>x.includes('不得延后')));
+  assert.ok(validateTransition(world,{...review,remaining:[]},31,35).some(x=>x.includes('连续')));
+  const result=fixture('重新规划后续故事',{regeneration:{from:31}},{ending:40,noDecisions:true});
+  assert.equal(reoutlineSchema(31).parse(result).plannedChapters,40);
 });
 
 test('最初规划20章也可以在第6章自然完结，并允许补全短篇终局',async t=>{

@@ -39,15 +39,15 @@ export const worldSchema = z.object({
   conflicts: z.array(proseEntry).max(40).default(() => []),
 });
 export const outlineSchema = z.object({
-  plannedChapters: z.number().int().min(1).max(30),
-  outline: z.array(z.object({ number: z.number().int().min(1).max(30), title: text, purpose: text, researchQuestion: z.string().trim().max(500).nullish() })).min(1).max(30),
-  decisionChapters: z.array(z.number().int().min(2).max(29)).default([]), world: worldSchema,
+  plannedChapters: z.number().int().min(1),
+  outline: z.array(z.object({ number: z.number().int().min(1), title: text, purpose: text, researchQuestion: z.string().trim().max(500).nullish() })).min(1),
+  decisionChapters: z.array(z.number().int().min(2)).default([]), world: worldSchema,
 }).superRefine((v, ctx) => {
   if (v.outline.length !== v.plannedChapters || v.outline.some((c, i) => c.number !== i + 1)) ctx.addIssue({ code: 'custom', message: '大纲必须连续且与计划章数一致' });
   if (new Set(v.decisionChapters).size !== v.decisionChapters.length) ctx.addIssue({ code: 'custom', message: '决策章节不能重复' });
 });
 export const reoutlineSchema = start => z.object({
-  plannedChapters: z.number().int().min(start).max(30),
+  plannedChapters: z.number().int().min(start),
   outline: outlineSchema.shape.outline,
   decisionChapters: outlineSchema.shape.decisionChapters,
 }).superRefine((v, ctx) => {
@@ -62,7 +62,7 @@ export const reviewSchema = z.object({
   resourceChanges: z.array(z.object({ id: text, delta: z.number(), reason: text })),
   finished: z.boolean(), endingReason: z.string(),
   ending: endingSchema,
-  remaining: z.array(z.object({ number: z.number().int().min(1).max(30), title: text, purpose: text, researchQuestion: z.string().trim().max(500).nullish() })).max(29),
+  remaining: z.array(z.object({ number: z.number().int().min(1), title: text, purpose: text, researchQuestion: z.string().trim().max(500).nullish() })),
   decision: z.object({ question: text, options: z.array(proseEntry).min(2).max(4), major: z.boolean().default(false), stakes: z.string().default('') }).nullable(),
 });
 export const rewriteReviewSchema = z.object({ passed: z.boolean(), issues: z.array(proseEntry), ending: endingSchema });
@@ -154,16 +154,16 @@ export function resourceIssues(before, review) {
   return [...new Set(issues)];
 }
 export const resourceRepairSchema = z.object({ resources:worldSchema.shape.resources, resourceChanges:reviewSchema.shape.resourceChanges });
-export function validateTransition(before, review, number) {
+export function validateTransition(before, review, number, plannedChapters) {
   const issues = [...review.issues];
   if (!review.passed) issues.push('模型一致性审核未通过');
   if (review.world.elapsedDays < before.elapsedDays) issues.push('时间发生倒退');
   issues.push(...resourceIssues(before, review));
-  if (number === 30 && !review.finished) issues.push('第 30 章必须收束主要冲突');
   if (review.finished && !review.endingReason.trim()) issues.push('完结必须说明主要冲突如何收束');
   if (!review.finished) {
     const end = review.remaining.at(-1)?.number || 0;
-    if (end < number + 1 || review.remaining.some((c, i) => c.number !== number + i + 1)) issues.push('后续大纲必须连续且不超过 30 章');
+    if (plannedChapters && end > plannedChapters) issues.push('后续大纲不得延后已计划的终章，应沿既有主线推进并完成终局');
+    if (end < number + 1 || review.remaining.some((c, i) => c.number !== number + i + 1)) issues.push('后续大纲必须从下一章连续编号并包含明确终章');
   }
   return [...new Set(issues)];
 }

@@ -110,7 +110,7 @@ export function registerRoutes(app, { store, engine, provider, imagery, storyLoc
   app.get('/api/stories', async () => store.listStories());
   app.post('/api/topics', async req => {
     const { profileId, direction, previous } = z.object({ profileId: text, direction: z.string().max(2000).default(''), previous: z.array(z.string().max(1500)).max(6).default([]) }).parse(req.body);
-    return provider.json(await store.profile(profileId), '生成模拟主题：给出4个彼此不同、可展开成完整反事实小说的事件，章数随故事自然收束，最多30章。返回 {topics:[{title:简短标题,event:以假如开头的完整模拟事件,angle:主要现实约束和有趣的因果冲突}]}。根据用户方向生成，方向为空则涵盖不同历史时代、人物和有限资源穿越。不要复用上次主题。不要生成正文，不要伪称做过联网考据，避免无敌主角和无限物资。', { direction, previous }, topicsSchema);
+    return provider.json(await store.profile(profileId), '生成模拟主题：给出4个彼此不同、可展开成完整反事实小说的事件，章数不限，但必须有明确结局并自然收束。返回 {topics:[{title:简短标题,event:以假如开头的完整模拟事件,angle:主要现实约束和有趣的因果冲突}]}。根据用户方向生成，方向为空则涵盖不同历史时代、人物和有限资源穿越。不要复用上次主题。不要生成正文，不要伪称做过联网考据，避免无敌主角和无限物资。', { direction, previous }, topicsSchema);
   });
   app.post('/api/stories', async req => {
     const input = createSchema.parse(req.body); profilesExist(input);
@@ -187,7 +187,7 @@ export function registerRoutes(app, { store, engine, provider, imagery, storyLoc
     s.status = 'generating'; store.saveStory(s); launch(s.id); return { ok: true };
   });
   app.post('/api/stories/:id/chapters/:number/regenerate', async req => {
-    const id = req.params.id, number = z.coerce.number().int().min(1).max(30).parse(req.params.number);
+    const id = req.params.id, number = z.coerce.number().int().min(1).parse(req.params.number);
     const { instruction } = z.object({ instruction: z.string().max(2000).default('') }).parse(req.body || {});
     get(id);
     if (!store.chapters(id).some(c => c.number === number)) throw new Error('只能重新生成已完成章节');

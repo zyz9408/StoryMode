@@ -7,7 +7,7 @@ export const scorecardSchema=z.object({
   cards:z.array(z.object({
     category:z.enum(Object.keys(scoreWeights)),name:z.string().trim().min(1).max(200),
     score:z.number().min(0).max(100).nullable(),opponentOutcomeScore:z.number().min(0).max(100).nullable().optional(),title:z.string().trim().min(1).max(80),
-    comment:z.string().trim().min(1).max(2000),chapters:z.array(z.number().int().positive()).max(30),
+    comment:z.string().trim().min(1).max(2000),chapters:z.array(z.number().int().positive()),
   })).length(5),
 }).superRefine((v,ctx)=>{
   for(const category of Object.keys(scoreWeights))if(v.cards.filter(c=>c.category===category).length!==1)ctx.addIssue({code:'custom',message:`评分需包含且仅包含一项${category}`});

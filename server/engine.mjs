@@ -54,7 +54,7 @@ export class Engine extends EventEmitter {
       macroState: this.macroState(s),
       chatHistory: chapters.flatMap(c=>[{role:'assistant',content:c.body},...s.decisions.filter(d=>d.chapter===c.number).map(d=>({role:'user',content:d.choice}))]),
       ...researchContext(s),
-      world: s.world, outline: s.outline, regeneration: s.regeneration,
+      world: s.world, plannedChapters: s.plannedChapters, outline: s.outline, regeneration: s.regeneration,
       summaries: chapterSummaries(chapters, s.phase==='evaluation'),
       recentProse: storyProse(chapters.at(-1)?.body || '').slice(-5000), decisions: s.decisions,
     };
@@ -102,19 +102,18 @@ export class Engine extends EventEmitter {
     }
     if (s.phase === 'reoutline') {
       s.progress = `正在从第 ${s.regeneration.from} 章重新规划后续故事`; this.checkpoint(s, signal);
-      const result = await json('重新规划后续故事。只依据已完成前文、当前世界和 regeneration.instruction；此前删除的未来不再成立。返回 plannedChapters（全书最终章号）、outline（从 regeneration.from 开始连续至终章的 number,title,purpose）、decisionChapters（只在重大转折安排，允许为空）。不得改写前文或重置资源。最迟30章结束，可自然提前完结。后续写作落实重生成要求。' + hint, this.context(s), reoutlineSchema(s.regeneration.from));
+      const result = await json('重新规划后续故事。只依据已完成前文、当前世界和 regeneration.instruction；此前删除的未来不再成立。返回 plannedChapters（全书最终章号）、outline（从 regeneration.from 开始连续至终章的 number,title,purpose）、decisionChapters（只在重大转折安排，允许为空）。不得改写前文或重置资源。章数不设上限，但必须规划有限、完整的故事与明确终章，可自然提前完结。后续写作落实重生成要求。' + hint, this.context(s), reoutlineSchema(s.regeneration.from));
       this.guard(signal); Object.assign(s, result); s.phase = 'chapters'; s.status = 'generating'; this.checkpoint(s, signal);
     }
     while (s.phase === 'chapters') {
       this.guard(signal);
       const number = this.store.chapterCount(s.id) + 1;
-      if (number > 30) throw new Error('已到章数上限，缺少有效结局检查点');
       const question = s.outline.find(c=>c.number===number)?.researchQuestion?.trim();
       if (dynamic && question && !s.draft?.body) await collectResearch(this,s,signal,question,number);
-      const terminal = number === 30 || number === s.plannedChapters || s.outline.length === 1;
-      const allowDecision = !terminal && number >= 2 && number < 30 && number - (s.decisions.at(-1)?.chapter || -2) >= 4;
+      const terminal = number >= s.plannedChapters || s.outline.length === 1;
+      const allowDecision = !terminal && number >= 2 && number - (s.decisions.at(-1)?.chapter || -2) >= 4;
       const isDecision = allowDecision && (s.decisionChapters || []).includes(number);
-      const ctx = { ...this.context(s), number, isDecision, allowDecision, terminal, endingConstraint: number >= 25 ? '必须收束；第30章解决主要冲突' : '依据因果动态安排完结' };
+      const ctx = { ...this.context(s), number, isDecision, allowDecision, terminal, endingConstraint: '章数不设固定上限，但必须在已计划的终章完成终局；可提前收束，不得延后终章或新增无关冲突拖延' };
       if (!s.draft || s.draft.number !== number) {
         const outline = s.outline.find(c => c.number === number);
         s.draft = { number, plan: { title: outline?.title || `第${number}章`, scenes: [] }, parts: [], partial: '', body: '', repairs: 0, issues: [] };
@@ -151,12 +150,12 @@ export class Engine extends EventEmitter {
       while (true) {
         s.progress = `第 ${number} 章：检查字数、因果与资源${d.repairs ? `（修订 ${d.repairs}/${repairLimit}）` : ''}`;
         this.checkpoint(s, signal);
-        review = (fast && d.selfReview) || await json(reviewTask + hint, { ...this.context(s), number, isDecision, allowDecision, title: d.plan.title, body: storyProse(d.body) }, reviewSchemaFor(s.world));
+        review = (fast && d.selfReview) || await json(reviewTask + hint, { ...this.context(s), number, isDecision, allowDecision, terminal, title: d.plan.title, body: storyProse(d.body) }, reviewSchemaFor(s.world));
         delete d.selfReview;
         review = await this.settleReview(s, review, d.body, profile, signal);
         review = await recoverEndingEvidence(this.provider, profile, storyProse(d.body), review, signal);
         this.guard(signal);
-        const issues = [...validateTransition(s.world, review, number), ...narrativeIssues(d.body), ...endingIssues(d.body, review)];
+        const issues = [...validateTransition(s.world, review, number, s.plannedChapters), ...narrativeIssues(d.body), ...endingIssues(d.body, review)];
         if (terminal && !review.finished) issues.push('已到计划终章，必须写完整人生、组织及时代终局，不能再扩展后续大纲');
         d.finalizing = terminal || review.finished;
         const words = countWords(d.body);
