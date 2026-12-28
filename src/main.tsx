@@ -1,3 +1,4 @@
+import { MIN_CHAPTER_WORDS } from '../server/chapter-rules.mjs';
 import { researchLabels, researchMode, researchStatus } from '../server/research.mjs';
 import { StoryContent } from './StoryContent';
 import { ModelErrorDetails, type ModelDiagnostic } from './ModelErrorDetails';
@@ -84,7 +85,7 @@ function ThemeIdeas({ profileId, choose }: { profileId:string; choose:(v:string)
   return <div className="theme-ideas"><div className="theme-heading"><strong>让 AI 帮你想一个假如</strong><span>使用下方选择的文字模型</span></div><div className="inline-field"><input aria-label="主题方向" maxLength={2000} placeholder="可选方向：三国、商业、普通人穿越、科技变革…" value={direction} onChange={e=>setDirection(e.target.value)}/><button type="button" className="secondary" disabled={busy||!profileId} onClick={async()=>{setBusy(true);setError('');setDiagnostics(null);try{const r=await api<{topics:typeof ideas}>('/topics',{profileId,direction,previous:ideas.map(i=>i.event)});setIdeas(r.topics);}catch(e){setError((e as Error).message);setDiagnostics((e as Error & {details?:ModelDiagnostic}).details||null);}finally{setBusy(false);}}}>{busy?'构思中…':ideas.length?'换一批主题':'AI 生成主题'}</button></div>{!profileId&&<p className="hint">先选择一个已配置的文字模型。</p>}{error&&<ModelErrorDetails message={error} details={diagnostics}/> }<div className="idea-grid">{ideas.map(idea=><button type="button" className="idea-card" key={idea.title} onClick={()=>choose(idea.event)}><strong>{idea.title}</strong><p>{idea.event}</p><small>{idea.angle}</small><span>使用这个主题 ↗</span></button>)}</div></div>;
 }
 function Settings({ profiles, refresh, close }: { profiles:Profile[]; refresh:()=>Promise<void>; close:()=>void }) {
-  const blank = { id:'', name:'', baseUrl:'https://api.openai.com/v1', model:'', apiKey:'', hasKey:false, stream:true, authMode:'api' as 'api'|'management', purpose:'text' as 'text'|'research'|'image', researchMode:'auto' as NonNullable<Profile['researchMode']>, imageMode:'auto' as 'auto'|'images'|'gemini' };
+  const blank = { id:'', name:'', baseUrl:'https://api.openai.com/v1', model:'', apiKey:'', hasKey:false, keySaved:false, rememberKey:true, stream:true, authMode:'api' as 'api'|'management', purpose:'text' as 'text'|'research'|'image', researchMode:'auto' as NonNullable<Profile['researchMode']>, imageMode:'auto' as 'auto'|'images'|'gemini' };
   const [form, setForm] = useState(blank);
   const [models, setModels] = useState<string[]>([]);
   const [message, setMessage] = useState(''); const [busy, setBusy] = useState(false); const [failed, setFailed] = useState(false);
@@ -96,12 +97,14 @@ function Settings({ profiles, refresh, close }: { profiles:Profile[]; refresh:()
   const action = async (kind:'save'|'models'|'text'|'research') => {
     setBusy(true); setMessage(''); setFailed(false);
     try {
-      const profile = {...form, id:form.id || undefined, apiKey:form.apiKey || undefined};
+      const profile = {...form, id:form.id || undefined, apiKey:form.apiKey.trim() || undefined, rememberKey:browserMode ? form.rememberKey : undefined};
       if (kind === 'save') {
         const saved = await api<Profile>('/profiles', profile);
         setForm(f=>({...f,...saved,apiKey:''}));
         await refresh();
-        setMessage(browserMode?'配置已保存。密钥仅保留在当前标签页会话中，关闭后需重新填写。':'配置已保存，API Key 由 Windows 当前用户加密保护。');
+        const keyStatus = !saved.hasKey ? '未填写密钥。' : !browserMode ? '密钥由 Windows 当前用户加密保护。'
+          : saved.keySaved ? '密钥已在此浏览器加密保存，重新打开也能使用。' : '密钥只保留在当前标签页，关闭后需要重新填写。';
+        setMessage('配置已保存。'+keyStatus);
       } else {
         const result = await api<{message:string; models:string[]}>('/profiles/probe',{profile,kind});
         if (kind === 'models') setModels(result.models);
@@ -115,7 +118,11 @@ function Settings({ profiles, refresh, close }: { profiles:Profile[]; refresh:()
       <div className="form-grid"><label>连接方式<select value={form.authMode} onChange={e=>{field('authMode',e.target.value);field('apiKey','');}}><option value="api">OpenAI 兼容 API Key</option><option value="management">CLIProxyAPI 管理密钥</option></select></label><label>配置用途<select value={form.purpose} onChange={e=>field('purpose',e.target.value)}><option value="text">文字 / AI 主题</option><option value="research">联网考据</option><option value="image">生图</option></select></label></div>
       {form.authMode==='management'&&<div className="notice">可填写 management.html 地址，程序自动识别 API 根路径。管理密钥只用于只读获取业务凭证，不会直接发送给模型接口。<button type="button" className="text-link" onClick={()=>{field('baseUrl','https://mofi1994.top/management.html');if(!form.name)field('name','Mofi 管理端');}}>使用 mofi1994 管理地址</button></div>}
       <div className="form-grid"><label>配置名称<input required placeholder="例如：长篇写作 / 插图模型" value={form.name} onChange={e=>field('name',e.target.value)}/></label><label>Base URL<input required type="url" value={form.baseUrl} onChange={e=>field('baseUrl',e.target.value)}/></label></div>
-      <label>{form.authMode==='management'?'管理密钥':'API Key'} <span className="optional">{form.hasKey?'已保存 · 留空保持原值':browserMode?'仅本标签页会话':'仅保存在本机'}</span><input autoComplete="off" type="password" placeholder={form.hasKey?(browserMode?'••••••••（会话中已保存）':'••••••••（已加密保存）'):form.authMode==='management'?'填写管理密钥':'sk-…'} value={form.apiKey} onChange={e=>field('apiKey',e.target.value)}/></label>
+      <label>{form.authMode==='management'?'管理密钥':'API Key'} <span className="optional">{form.hasKey?'留空保持原值':browserMode?'保存在此浏览器':'仅保存在本机'}</span><input autoComplete="off" type="password" placeholder={form.hasKey?(browserMode&&!form.keySaved?'••••••••（仅当前标签页）':'••••••••（已加密保存）'):form.authMode==='management'?'填写管理密钥':'sk-…'} value={form.apiKey} onChange={e=>field('apiKey',e.target.value)}/></label>
+      {browserMode&&<>
+        <label className="checkbox"><input type="checkbox" checked={form.rememberKey} onChange={e=>field('rememberKey',e.target.checked)}/>在此浏览器记住密钥</label>
+        <p className="hint">{form.rememberKey?'保存后关闭页面仍可使用。共用电脑请取消勾选。':'保存后只在当前标签页使用，并移除此配置之前记住的密钥。'}</p>
+      </>}
       <label>模型名称<div className="inline-field"><input required list="models" placeholder="填写模型 ID，或载入列表后选择" value={form.model} onChange={e=>field('model',e.target.value)}/><button type="button" className="secondary" onClick={()=>void action('models')}>{form.purpose==='image'?'载入生图模型':'载入列表'}</button></div><datalist id="models">{models.map(m=><option key={m} value={m}/>)}</datalist></label>
       <ModelChoices models={models} value={form.model} change={v=>field('model',v)} imageOnly={form.purpose==='image'}/>
       <div className="form-grid"><label>联网接口模式<select value={form.researchMode} onChange={e=>field('researchMode',e.target.value)}>
@@ -172,7 +179,7 @@ function NewStory({ profiles, presets, close, created, openSettings }: { profile
     <ImageModelField profileId={form.imageProfile} value={form.imageModel} change={v=>field('imageModel',v)} profiles={profiles}/>
 
     <label className="checkbox"><input type="checkbox" checked={form.autoImages} onChange={e=>field('autoImages',e.target.checked)}/>每章完成后自动生成插图（默认开启）</label><p className="hint">立绘及每章插图使用所选生图模型并产生相应供应商费用。未配置时保存待处理状态，正文继续生成。</p>
-    <div className="creation-note"><Icon name="book"/><div><strong>章数不限，故事必须完结 · 每章 至少3000 字</strong><p>随故事自然收束，在关键节点由你决定。长篇生成会多次调用模型并产生供应商费用。</p></div></div>
+    <div className="creation-note"><Icon name="book"/><div><strong>章数不限，故事必须完结 · 每章至少 {MIN_CHAPTER_WORDS} 字</strong><p>随故事自然收束，在关键节点由你决定。长篇生成会多次调用模型并产生供应商费用。</p></div></div>
     {error&&<p className="notice danger">{error}</p>}<div className="actions"><button className="primary" disabled={!form.textProfile}>{busy?'正在创建…':'生成开局设定'}<Icon name="arrow" size={17}/></button>{!profiles.length&&<button type="button" className="secondary" onClick={openSettings}>先配置模型</button>}</div>
   </fieldset></form></Modal>;
 }
@@ -254,7 +261,7 @@ function App() {
       {error&&<div className="global-error" role="alert"><span>{error}</span><button className="icon-button" aria-label="关闭错误" onClick={()=>setError('')}><Icon name="close" size={16}/></button></div>}
       {error&&error===detailMessage&&errorDetails&&<ModelErrorDetails message={error} details={errorDetails}/>}
       {!active?<div className="library"><section className="hero"><div className="hero-copy"><div className="eyebrow"><span/> A DIFFERENT TURN OF HISTORY</div><h1>如果那一天，<br/>世界走向了另一边。</h1><p>从一个假如出发，让人物、时代与现实相遇。<br/>在长篇故事里，亲历选择之后的每一次回响。</p><button className="primary" onClick={()=>setModal('new')}>写下你的第一个假如 <Icon name="arrow" size={18}/></button><div className="hero-footnote">有据可循的世界 <i/> 由你决定的转折</div></div><div className="hero-art" aria-hidden="true"><div className="orbit orbit-one"/><div className="orbit orbit-two"/><div className="sun-disc"/><div className="art-mountain mountain-back"/><div className="art-mountain mountain-front"/><div className="art-line"/><div className="art-seal">未竟之史</div><span className="art-caption">ONE PREMISE. MANY POSSIBILITIES.</span><div className="art-coordinate">叁国 · 异闻录<br/>卷之〇一</div></div></section>
-        <div className="feature-strip"><div><span>01</span><Icon name="globe"/><p>依据现实推演<small>由模型处理背景与人物逻辑</small></p></div><div><span>02</span><Icon name="book"/><p>章数随故事自然收束<small>每章 至少3000 字，随因果收束</small></p></div><div><span>03</span><Icon name="leaf"/><p>关键时刻，由你选择<small>每个决定都有代价与后果</small></p></div></div>
+        <div className="feature-strip"><div><span>01</span><Icon name="globe"/><p>依据现实推演<small>由模型处理背景与人物逻辑</small></p></div><div><span>02</span><Icon name="book"/><p>章数随故事自然收束<small>每章至少 {MIN_CHAPTER_WORDS} 字，随因果收束</small></p></div><div><span>03</span><Icon name="leaf"/><p>关键时刻，由你选择<small>每个决定都有代价与后果</small></p></div></div>
         <section className="books-section"><div className="section-heading"><div><div className="eyebrow">YOUR COLLECTION</div><h2>模拟书架 <span>{books.length.toString().padStart(2,'0')}</span></h2></div><span className="muted small">{books.length?'按最近更新排列':'还没有故事，可能性正在等你。'}</span></div><div className="book-grid">{books.map((b,i)=><article className="book-card" key={b.id}><button className="book-open" aria-label={`阅读《${b.title}》`} onClick={()=>open(b.id)}><div className={'book-cover cover-'+i%3}><div className="cover-rule"/><span className="cover-kicker">异史 / {String(i+1).padStart(2,'0')}</span><h3>{b.title}</h3><div className="cover-bottom"><span>{b.name} · 模拟手记</span><Icon name="arrow"/></div></div><div className="book-meta"><span className={'status '+b.status}>{statuses[b.status]}</span><span>{b.count} 章 · {new Date(b.updated).toLocaleDateString('zh-CN')}</span></div></button><button className="book-delete" aria-label={`删除《${b.title}》`} disabled={busy} onClick={()=>{setError('');setDeleteTarget(b);}}>删除</button></article>)}<button className="empty-book" onClick={()=>setModal('new')}><span className="plus-circle"><Icon name="plus" size={25}/></span><h3>{books.length?'再开启一种可能':'你的第一部异史'}</h3><p>一个名字，一个假如。<br/>余下的故事，慢慢展开。</p><span className="text-link">新建模拟 <Icon name="arrow" size={15}/></span></button></div></section>
         <section className="inspiration"><span className="eyebrow">不妨从这里开始</span><button onClick={()=>setModal('new')}><span className="example-number">I.</span> 假如带着 100 箱佳得乐回到三国 <Icon name="arrow" size={18}/></button><button onClick={()=>setModal('new')}><span className="example-number">II.</span> 假如关羽没有死，三国会如何发展 <Icon name="arrow" size={18}/></button></section>
         <footer className="page-footer">历史提供起点，选择改变方向。<span>反事实故事属于推演，不代表必然发生的历史。</span></footer>

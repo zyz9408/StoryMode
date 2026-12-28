@@ -10,6 +10,27 @@ function requestValue(request) {
     request.onerror=()=>reject(request.error);
   });
 }
+// Bind ciphertext to this profile and endpoint. The browser stores the
+// non-extractable CryptoKey alongside the ciphertext, never in the profile.
+function keyBinding(p) {
+  return new TextEncoder().encode(JSON.stringify([p.id,p.baseUrl,p.authMode || 'api']));
+}
+async function protectKey(profile, value) {
+  if(!crypto.subtle)throw new Error('当前浏览器无法加密保存密钥，请使用 HTTPS 或取消勾选记住密钥');
+  const key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const encrypted=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:keyBinding(profile)},key,new TextEncoder().encode(value));
+  return {key,iv,encrypted};
+}
+async function readKey(profile, {key,iv,encrypted}) {
+  try {
+    const bytes=await crypto.subtle.decrypt({name:'AES-GCM',iv,additionalData:keyBinding(profile)},key,encrypted);
+    return new TextDecoder().decode(bytes);
+  } catch {
+    throw new Error('无法读取此配置的密钥，请重新填写并保存');
+  }
+}
+
 export class BrowserStore {
   static async open() {
     const name = 'storymode-pages-v1:' + location.pathname.replace(/index\.html$/, '');
@@ -70,15 +91,43 @@ export class BrowserStore {
   }
   async flush() { await Promise.all([...this.pending]);if(this.error)throw this.error; }
   put(table,key,value) { const promise=this.write([[table,key,value]]);this.data[table].set(key,clone(value));return promise; }
-  async saveProfile(input) {
-    const id=input.id||crypto.randomUUID(), old=this.data.profiles.get(id);
-    if(old && old.authMode!==input.authMode && sessionStorage.getItem(this.key(id)) && !input.apiKey)throw new Error('切换鉴权方式时请重新填写密钥');
-    const {apiKey,...data}={...input,id};
-    if(apiKey!==undefined)sessionStorage.setItem(this.key(id),apiKey);
-    await this.put('profiles',id,data);return {...data,hasKey:!!sessionStorage.getItem(this.key(id))};
+  profileInfo(p) {
+    const keySaved=this.data.preferences.has('credential:'+p.id);
+    return {...clone(p),keySaved,hasKey:keySaved || !!sessionStorage.getItem(this.key(p.id))};
   }
-  profiles() { return [...this.data.profiles.values()].map(p=>({...clone(p),hasKey:!!sessionStorage.getItem(this.key(p.id))})); }
-  async profile(id) { const p=this.data.profiles.get(id);if(!p)throw new Error('请先保存并选择模型配置');return {...clone(p),apiKey:sessionStorage.getItem(this.key(id))||''}; }
+  async saveProfile(input) {
+    const id=input.id || crypto.randomUUID(), old=this.data.profiles.get(id);
+    const {apiKey,rememberKey=old?.rememberKey ?? true,...fields}=input;
+    const data={...fields,id,rememberKey};
+    const slot='credential:'+id, previous=this.data.preferences.get(slot);
+    const session=this.key(id), temporary=sessionStorage.getItem(session);
+    if(old && (previous || temporary) && !apiKey && (old.baseUrl!==data.baseUrl || (old.authMode || 'api')!==data.authMode))
+      throw new Error('切换地址或鉴权方式时请重新填写密钥');
+    // Keep the legacy tab key available until an explicit save succeeds.
+    const value=apiKey ?? (previous ? await readKey(old,previous) : temporary || '');
+    const record=rememberKey && value ? (previous && apiKey===undefined ? previous : await protectKey(data,value)) : undefined;
+    if(!rememberKey && value)sessionStorage.setItem(session,value);
+    try {
+      await this.write([['profiles',id,data],['preferences',slot,record]]);
+    } catch (error) {
+      if(temporary===null)sessionStorage.removeItem(session);
+      else sessionStorage.setItem(session,temporary);
+      throw error;
+    }
+    this.data.profiles.set(id,data);
+    if(record)this.data.preferences.set(slot,record);
+    else this.data.preferences.delete(slot);
+    if(rememberKey || !value)sessionStorage.removeItem(session);
+    return this.profileInfo(data);
+  }
+  profiles() { return [...this.data.profiles.values()].map(p=>this.profileInfo(p)); }
+  async profile(id) {
+    const p=this.data.profiles.get(id);
+    if(!p)throw new Error('请先保存并选择模型配置');
+    const record=this.data.preferences.get('credential:'+id);
+    const apiKey=record ? await readKey(p,record) : sessionStorage.getItem(this.key(id)) || '';
+    return {...clone(p),apiKey};
+  }
   presets() { return [...this.data.presets.values()].map(p=>presetSchema.parse(clone(p))); }
   preset(id) { const p=this.data.presets.get(id);return p?presetSchema.parse(clone(p)):null; }
   savePreset(p) { this.put('presets',p.id,p);return p; }

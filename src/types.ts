@@ -1,5 +1,5 @@
 import type { ModelDiagnostic } from './ModelErrorDetails';
-export type Profile = { id: string; name: string; baseUrl: string; model: string; hasKey: boolean; stream: boolean; authMode?:'api'|'management'; purpose?:'text'|'research'|'image'; researchMode?:'auto'|'responses'|'chat'|'gemini'; imageMode?:'auto'|'images'|'gemini' };
+export type Profile = { id: string; name: string; baseUrl: string; model: string; hasKey: boolean; rememberKey?:boolean; keySaved?:boolean; stream: boolean; authMode?:'api'|'management'; purpose?:'text'|'research'|'image'; researchMode?:'auto'|'responses'|'chat'|'gemini'; imageMode?:'auto'|'images'|'gemini' };
 export type Setup = { title: string; kind: '穿越' | '历史改写' | '其他'; era: string; location: string; identity: string; goal: string; resources: string; assumptions: string };
 export type World = { time: string; elapsedDays: number; characters: {name:string; location:string; knowledge:string; motivation:string; appearance:string}[]; relationships:string[]; factions:string[]; resources:{id:string;name:string;quantity:number;unit:string;note:string}[]; conflicts:string[] };
 export type Source = { title:string; url:string };

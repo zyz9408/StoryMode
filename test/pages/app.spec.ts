@@ -132,14 +132,50 @@ test('Pages子路径：预设、浏览器直连、15章完结、生图、刷新�
   expect(apiRequests).toEqual([]);expect(errors).toEqual([]);
 });
 
-test('页面刷新中断生成保留检查点，密钥不进入持久化数据库',async({page})=>{
+test('页面刷新中断生成保留检查点，密钥明文不进入持久化数据库',async({page})=>{
   await page.goto('./');await configure(page);
   await page.getByRole('button',{name:'开启新的模拟'}).click();await page.getByLabel('你的名字').fill('恢复测试');await page.getByLabel('你想模拟什么？').fill('假如关羽没有死');
   await page.getByRole('button',{name:'生成开局设定'}).click();await expect(page.getByRole('heading',{name:'先确定世界的起点。'})).toBeVisible();
   await page.route('**/chat/completions',async route=>{await new Promise(r=>setTimeout(r,3000));await route.continue().catch(()=>{});});
   await page.getByRole('button',{name:'确认设定，开始推演'}).click();await expect(page.getByRole('button',{name:'暂停',exact:true})).toBeVisible();
   await page.reload();await page.unroute('**/chat/completions');await expect(page.getByRole('button',{name:'继续推演'})).toBeVisible();
-  const stored=await page.evaluate(async()=>{const databases=await indexedDB.databases();const db=await new Promise<IDBDatabase>(resolve=>{const r=indexedDB.open(databases.find(d=>d.name?.startsWith('storymode-pages'))!.name!);r.onsuccess=()=>resolve(r.result);});const out=[];for(const table of ['profiles','stories','chapters','presets']){out.push(await new Promise(resolve=>{const r=db.transaction(table).objectStore(table).getAll();r.onsuccess=()=>resolve(r.result);}));}db.close();return JSON.stringify(out);});
+  const stored=await page.evaluate(async()=>{const databases=await indexedDB.databases();const db=await new Promise<IDBDatabase>(resolve=>{const r=indexedDB.open(databases.find(d=>d.name?.startsWith('storymode-pages'))!.name!);r.onsuccess=()=>resolve(r.result);});const out=[];for(const table of ['profiles','stories','chapters','presets','preferences']){out.push(await new Promise(resolve=>{const r=db.transaction(table).objectStore(table).getAll();r.onsuccess=()=>resolve(r.result);}));}db.close();return JSON.stringify(out);});
   expect(stored).not.toContain('pages-test-secret');await page.getByRole('button',{name:'继续推演'}).click();await expect(page.locator('.decision-box .eyebrow')).toContainText('第 3 章',{timeout:30000});
   await page.reload();await expect(page.locator('.story-tags')).toContainText('3 / 15 章');
+});
+
+test('保存密钥后关闭标签页仍能鉴权，留空保存不丢失，取消记住后仅保留当前会话',async({page,context})=>{
+  await page.goto('./');
+  await configure(page);
+  const openProfile=async()=>{
+    const p=await context.newPage();
+    await p.goto('./');
+    await p.getByRole('button',{name:/^模型连接/}).click();
+    await p.getByRole('button',{name:'浏览器测试',exact:true}).click();
+    return p;
+  };
+  const save=async(p:typeof page)=>{
+    await p.getByRole('button',{name:'保存配置',exact:true}).click();
+    await expect(p.getByRole('status')).toContainText('配置已保存');
+  };
+  const auth=async(p:typeof page)=>{
+    const request=p.waitForRequest(r=>r.url().endsWith('/v1/models') && r.method()==='GET');
+    await p.getByRole('button',{name:'载入列表',exact:true}).click();
+    await expect(p.getByRole('status')).toContainText('已载入 4 个模型');
+    return (await request).headers().authorization;
+  };
+  expect(await page.evaluate(()=>JSON.stringify(sessionStorage))).not.toContain('pages-test-secret');
+  await page.close();
+  const reopened=await openProfile();
+  await expect(reopened.getByLabel('在此浏览器记住密钥')).toBeChecked();
+  await expect(reopened.locator('input[type=password]')).toHaveValue('');
+  await save(reopened);
+  expect(await auth(reopened)).toBe('Bearer pages-test-secret');
+  await reopened.getByLabel('在此浏览器记住密钥').uncheck();
+  await save(reopened);
+  expect(await auth(reopened)).toBe('Bearer pages-test-secret');
+  await reopened.close();
+  const temporary=await openProfile();
+  await expect(temporary.getByLabel('在此浏览器记住密钥')).not.toBeChecked();
+  expect(await auth(temporary)).toBeUndefined();
 });

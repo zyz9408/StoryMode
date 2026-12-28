@@ -18,7 +18,7 @@ export const profileSchema = z.object({
   id: z.string().optional(), name: text.max(80),
   baseUrl: z.url().refine(v => ['http:', 'https:'].includes(new URL(v).protocol), '仅支持 HTTP(S)'),
   model: z.string().trim().max(160), apiKey: z.string().max(4096).optional(),
-  stream: z.boolean().default(true),
+  stream: z.boolean().default(true), rememberKey:z.boolean().optional(),
   authMode: z.enum(['api', 'management']).default('api'),
   purpose: z.enum(['text', 'research', 'image']).default('text'),
   researchMode: z.enum(['auto', 'responses', 'chat', 'gemini']).default('auto'),
